@@ -1,0 +1,31 @@
+name: Vote tally (reusable)
+
+# 统计 Discussion「新功能投票总楼」的投票，规则见 scripts/vote_tally.py。
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 本仓库的提交 SHA，与调用方 uses 里的一致
+        required: true
+        type: string
+      comment_id:
+        description: 只统计指定楼层；留空统计所有到期楼层
+        default: ''
+        type: string
+
+jobs:
+  tally:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: xjtu-dzhz/automation
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Tally votes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENT_ID: ${{ inputs.comment_id }}
+        run: python3 scripts/vote_tally.py

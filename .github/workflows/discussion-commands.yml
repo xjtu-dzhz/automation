@@ -1,0 +1,53 @@
+name: Discussion commands (reusable)
+
+# 讨论区评论命令（/toissue、/attachcomment、/update-market、/tally），用法见 scripts/discussion_commands.py。
+# 触发条件、permissions、concurrency 都在调用方；GITHUB_TOKEN 也是调用方的。
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 本仓库的提交 SHA，与调用方 uses 里的一致
+        required: true
+        type: string
+      feedback_base_url:
+        default: https://api.dzhz.top/feedback
+        type: string
+      feedback_category:
+        default: 用户反馈
+        type: string
+      announce_category:
+        default: announcements
+        type: string
+      market_repo:
+        default: xjtu-dzhz/dzhz-server
+        type: string
+      plugin_category:
+        default: plugin-release
+        type: string
+    secrets:
+      FEEDBACK_ADMIN_TOKEN: { required: false }
+      MARKET_SYNC_TOKEN: { required: false }
+
+jobs:
+  commands:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: xjtu-dzhz/automation
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Handle command
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENT_NODE_ID: ${{ github.event.comment.node_id }}
+          FEEDBACK_BASE_URL: ${{ inputs.feedback_base_url }}
+          FEEDBACK_ADMIN_TOKEN: ${{ secrets.FEEDBACK_ADMIN_TOKEN }}
+          FEEDBACK_CATEGORY: ${{ inputs.feedback_category }}
+          ANNOUNCE_CATEGORY: ${{ inputs.announce_category }}
+          MARKET_SYNC_TOKEN: ${{ secrets.MARKET_SYNC_TOKEN }}
+          MARKET_REPO: ${{ inputs.market_repo }}
+          PLUGIN_CATEGORY: ${{ inputs.plugin_category }}
+        run: python3 scripts/discussion_commands.py

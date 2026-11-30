@@ -1,0 +1,115 @@
+name: Announce (reusable)
+
+# 讨论区公告 → bulletin.json：提交到调用方仓库的 announce 分支，再传 OSS、刷 ESA。
+# 触发条件、permissions、concurrency 都在调用方；GITHUB_TOKEN 也是调用方的。
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 本仓库的提交 SHA，与调用方 uses 里的一致
+        required: true
+        type: string
+      mode:
+        description: event / tally / poll
+        required: true
+        type: string
+      poll:
+        description: mode=poll 时的帖子号
+        default: ''
+        type: string
+      dry_run:
+        default: false
+        type: boolean
+      announce_category:
+        default: announcements
+        type: string
+      feedback_base_url:
+        default: https://api.dzhz.top/feedback
+        type: string
+    secrets:
+      FEEDBACK_ADMIN_TOKEN: { required: false }
+      OSS_ACCESS_KEY_ID: { required: false }
+      OSS_ACCESS_KEY_SECRET: { required: false }
+      OSS_ENDPOINT: { required: false }
+      OSS_BUCKET: { required: false }
+      ESA_SITE_ID: { required: false }
+      ESA_ACCESS_KEY_ID: { required: false }
+      ESA_ACCESS_KEY_SECRET: { required: false }
+
+jobs:
+  announce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+      OUT_DIR: announce
+      ANNOUNCE_CATEGORY: ${{ inputs.announce_category }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: xjtu-dzhz/automation
+          ref: ${{ inputs.ref }}
+          path: automation
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: announce
+          path: announce
+          fetch-depth: 0
+
+      - name: Build
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FEEDBACK_BASE_URL: ${{ inputs.feedback_base_url }}
+          FEEDBACK_ADMIN_TOKEN: ${{ secrets.FEEDBACK_ADMIN_TOKEN }}
+          POLL_NUMBER: ${{ inputs.poll }}
+          MODE: ${{ inputs.mode }}
+        run: python3 automation/scripts/announce.py "$MODE"
+
+      - name: Commit to announce
+        if: env.DRY_RUN != '1'
+        working-directory: announce
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo "没有变化"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "公告：由讨论区公告分类生成"
+          git push -q origin HEAD:announce
+
+      # GITHUB_TOKEN 推的提交不会触发 announce 分支上的 sync-announce，所以在这里自己传。
+      # 每趟都传、都刷：重传是幂等的，手动跑一次就能把 CDN 上的旧公告换掉。
+      - name: Upload bulletin to OSS
+        id: oss
+        if: env.DRY_RUN != '1'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          OSS_ENDPOINT: ${{ secrets.OSS_ENDPOINT }}
+          OSS_BUCKET: ${{ secrets.OSS_BUCKET }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check --timeout 30 --retries 3 oss2
+          python3 automation/scripts/oss_upload.py announce/bulletin.json "xjtu-toolbox/bulletin.json" "no-cache"
+          if [ -f announce/feedback-qa.json ]; then
+            python3 automation/scripts/oss_upload.py announce/feedback-qa.json "xjtu-toolbox/feedback-qa.json" "no-cache"
+          fi
+
+      # ESA 会缓存 bulletin.json 约 30 天，不认源站的 no-cache，传完必须主动刷
+      - name: Purge ESA cache for bulletin
+        if: steps.oss.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          ESA_SITE_ID: ${{ secrets.ESA_SITE_ID }}
+          ESA_ACCESS_KEY_ID: ${{ secrets.ESA_ACCESS_KEY_ID }}
+          ESA_ACCESS_KEY_SECRET: ${{ secrets.ESA_ACCESS_KEY_SECRET }}
+        run: |
+          if [ -n "$ESA_SITE_ID" ]; then
+            python3 -m pip install --quiet --disable-pip-version-check --timeout 30 --retries 3 alibabacloud_esa20240910 \
+              || { echo "::warning::装不上 ESA SDK，跳过缓存刷新"; exit 0; }
+          fi
+          python3 automation/scripts/esa_purge.py bulletin.json feedback-qa.json
