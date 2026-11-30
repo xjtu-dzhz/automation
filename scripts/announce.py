@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""讨论区公告分类（slug announcements）→ App 公告（bulletin.json，工作流提交到 announce 分支、再传 OSS）。
+"""讨论区公告分类「通知公告」→ App 公告（bulletin.json，工作流提交到 announce 分支、再传 OSS）。
 
     python3 announce.py event   # 讨论区有变动（新建 / 编辑 / 关闭 / 删除…）：重建公告，不统计
     python3 announce.py tally   # 每 4 天：统计投票、删已截止投票的票、过期的帖子关掉、生成「大家在问」，再重建
@@ -305,12 +305,12 @@ def to_bulletin(d: dict, created: datetime, closed_at: Optional[datetime]) -> tu
 
 
 def notices(gh: GitHub) -> list[Notice]:
-    """公告分类里最近 100 帖（开着的和关了的）。按 slug 认（ANNOUNCE_CATEGORY），名字也认。"""
+    """公告分类里最近 100 帖（开着的和关了的）。按 ANNOUNCE_CATEGORY 认：分类 ID（改名不变）、slug 或名字。"""
     owner, name = gh.owner_name()
-    want = env("ANNOUNCE_CATEGORY", "announcements")
+    want = env("ANNOUNCE_CATEGORY", "通知公告")
     repo = gh.graphql("""query($o:String!,$n:String!){repository(owner:$o,name:$n){
         discussionCategories(first:50){nodes{id name slug}}}}""", o=owner, n=name)["repository"]
-    cat = next((c["id"] for c in repo["discussionCategories"]["nodes"] if want in (c["slug"], c["name"])), None)
+    cat = next((c["id"] for c in repo["discussionCategories"]["nodes"] if want in (c["id"], c["slug"], c["name"])), None)
     if not cat:
         raise RuntimeError(f"讨论区没有「{want}」分类")
     got = gh.graphql("""query($o:String!,$n:String!,$c:ID!){repository(owner:$o,name:$n){

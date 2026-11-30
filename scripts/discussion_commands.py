@@ -31,7 +31,7 @@
 
     /update-market [url] [--tags a,b] [--featured|--no-featured] [--dry-run]
 
-* 只收 plugin-release（插件公告）分类的帖子，需要仓库 admin 权限；
+* 只收 「插件开发与发布」分类的帖子，需要仓库 admin 权限；
 * 下载插件 zip（只认 https、挡内网地址、限 32 MB），验 ECDSA P-256 签名、核对 files[] 清单，
   再把包内 dzhz.plugin.json 的信息写进 dzhz-server 的在线市场索引（Git Data API 一次提交）；
 * 推荐在对应版本的更新跟帖下面回复：直链只从被回复的那条评论里取，标题写的版本和包内 version
@@ -291,7 +291,7 @@ query($id: ID!) {
         body
         url
         closed
-        category { name slug }
+        category { id name slug }
         author { login }
         repository { id }
       }
@@ -399,6 +399,12 @@ class Discussion:
     closed: bool = False
     category: str = ""
     category_slug: str = ""
+    category_id: str = ""
+
+    def in_category(self, want: str) -> bool:
+        """want 是分类 ID（改名不变），也认 slug 和名字。"""
+        want = want.strip()
+        return bool(want) and want in (self.category_id, self.category_slug, self.category)
 
 
 @dataclass
@@ -518,6 +524,7 @@ def fetch_comment(client: GitHub, node_id: str) -> Comment:
         closed=bool(discussion_data.get("closed")),
         category=(discussion_data.get("category") or {}).get("name") or "",
         category_slug=(discussion_data.get("category") or {}).get("slug") or "",
+        category_id=(discussion_data.get("category") or {}).get("id") or "",
     )
     return Comment(
         node_id=node["id"],
@@ -648,8 +655,8 @@ def is_feedback_discussion(discussion: Discussion) -> bool:
     """判断讨论主帖是否为反馈帖（带工单标记或位于用户反馈分类）。"""
     if FEEDBACK_ITEM_RE.search(discussion.body):
         return True
-    expected_cat = (os.environ.get("FEEDBACK_CATEGORY") or "用户反馈").strip()
-    return bool(expected_cat and discussion.category == expected_cat)
+    expected_cat = os.environ.get("FEEDBACK_CATEGORY") or "用户反馈"
+    return discussion.in_category(expected_cat)
 
 
 def combine_feedback_content(custom_body: str, original_content: str) -> str:
@@ -1247,7 +1254,7 @@ class TallyHandler(CommandHandler):
                 raise CommandFailure("在要统计的那一楼里回复 `/tally`")
             self.dispatch(ctx, "vote-tally.yml", {"comment_id": str(c.reply_to_id)})
             return "已开始统计这一楼，结论稍后回复在本楼。"
-        if d.category_slug != os.environ.get("ANNOUNCE_CATEGORY", "announcements"):
+        if not d.in_category(os.environ.get("ANNOUNCE_CATEGORY") or "通知公告"):
             raise CommandFailure(f"只能在公告分类的投票帖或 #{VOTE_FLOOR_DISCUSSION} 投票总楼里用")
         if d.closed:
             raise CommandFailure("帖子已关闭，投票已从 App 撤下")
@@ -1274,7 +1281,7 @@ class TallyHandler(CommandHandler):
         log(f"已派发 {workflow}：{inputs}")
 
 
-PLUGIN_RELEASE_CATEGORY = "plugin-release"
+PLUGIN_RELEASE_CATEGORY = "插件开发与发布"
 MARKET_PUBLIC_URL = "https://dzhz.top/plugin-market.json"
 
 UPDATE_MARKET_USAGE = """用法：
@@ -1287,7 +1294,7 @@ UPDATE_MARKET_USAGE = """用法：
 - `--tags`：覆盖这个插件的标签（逗号隔开），根 `tags` 里没有的会一起加进去；`--tags -` 清空
 - `--featured` / `--no-featured`：改精选状态，不写就保持原样
 - `--dry-run`：只下载校验、回帖预览，不提交索引
-- 只收 `plugin-release`（插件公告）分类的帖子；索引写进 dzhz-server，需要 admin 权限"""
+- 只收 「插件开发与发布」分类的帖子；索引写进 dzhz-server，需要 admin 权限"""
 
 
 @dataclass
@@ -1476,9 +1483,9 @@ class UpdateMarketHandler(CommandHandler):
     def handle(self, ctx: Context, args: list[str]) -> str:
         parsed = parse_update_market(args)
         discussion = ctx.comment.discussion
-        category = os.environ.get("PLUGIN_CATEGORY", PLUGIN_RELEASE_CATEGORY)
-        if discussion.category_slug != category:
-            raise CommandFailure(f"只能在「插件公告」分类（`{category}`）的插件发布帖里用")
+        category = os.environ.get("PLUGIN_CATEGORY") or PLUGIN_RELEASE_CATEGORY
+        if not discussion.in_category(category):
+            raise CommandFailure("只能在「插件开发与发布」分类的插件发布帖里用")
 
         token = (os.environ.get("MARKET_SYNC_TOKEN") or "").strip()
         if not token:
@@ -2091,9 +2098,9 @@ def parse_feedback_reply_comment(comment_body: str, discussion_body: str) -> Opt
 
 
 def maybe_sync_feedback_reply(client: GitHub, owner: str, repo: str, comment: Comment) -> None:
-    expected_cat = (os.environ.get("FEEDBACK_CATEGORY") or "用户反馈").strip()
+    expected_cat = os.environ.get("FEEDBACK_CATEGORY") or "用户反馈"
     disc = comment.discussion
-    if disc.category != expected_cat or disc.closed:
+    if not disc.in_category(expected_cat) or disc.closed:
         log("评论里没有已注册的命令，跳过")
         return
     if comment.author_login in BOT_LOGINS:

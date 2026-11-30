@@ -22,7 +22,7 @@ on:
         default: false
         type: boolean
       announce_category:
-        default: announcements
+        default: DIC_kwDORTKuMs4DGBYS # 通知公告
         type: string
       feedback_base_url:
         default: https://api.dzhz.top/feedback

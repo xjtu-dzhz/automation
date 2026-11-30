@@ -14,16 +14,16 @@ on:
         default: https://api.dzhz.top/feedback
         type: string
       feedback_category:
-        default: 用户反馈
+        default: DIC_kwDORTKuMs4DL2Fk # 用户反馈
         type: string
       announce_category:
-        default: announcements
+        default: DIC_kwDORTKuMs4DGBYS # 通知公告
         type: string
       market_repo:
         default: xjtu-dzhz/dzhz-server
         type: string
       plugin_category:
-        default: plugin-release
+        default: DIC_kwDORTKuMs4DME9G # 插件开发与发布
         type: string
     secrets:
       FEEDBACK_ADMIN_TOKEN: { required: false }
