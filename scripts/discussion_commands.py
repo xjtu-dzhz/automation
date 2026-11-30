@@ -381,7 +381,7 @@ mutation($discussionId: ID!, $replyToId: ID, $body: String!) {
 ADD_ISSUE_COMMENT_MUTATION = """
 mutation($input: AddCommentInput!) {
   addComment(input: $input) {
-    comment { id url }
+    commentEdge { node { id url } }
   }
 }
 """
@@ -1101,7 +1101,7 @@ def add_issue_comment(client: GitHub, issue_id: str, body: str) -> str:
         # 不重试 mutation：服务端可能已经建好评论，只是响应丢了。
         retries=1,
     )
-    return data["addComment"]["comment"]["url"]
+    return data["addComment"]["commentEdge"]["node"]["url"]
 
 
 class ToIssueHandler(CommandHandler):
@@ -1226,7 +1226,7 @@ class AttachCommentHandler(CommandHandler):
         try:
             comment_url = add_issue_comment(ctx.client, issue["id"], body)
         except GitHubError as error:
-            log(f"::error::往 issue #{issue['number']} 写评论失败：{error}")
+            log(f"::error::往 issue #{issue['number']} 写评论失败：{error}；{json.dumps(error.errors, ensure_ascii=False)}")
             raise CommandFailure(public_api_message(error), fatal=True) from None
 
         state_note = "（当前 issue 已关闭）" if issue.get("state") == "CLOSED" else ""
@@ -1889,6 +1889,14 @@ def self_test() -> None:
     assert build_attach_body("[c](u)", "alice", "bob", "正文") == (
         "> 来自于 [c](u) 的附加信息，由 @alice 提出，并由 @bob 附加于此\n\n正文"
     )
+
+    # AddCommentPayload 没有 comment 字段，选了它 GitHub 会拒绝整条请求（issue 评论与讨论评论的返回结构不同）。
+    class AddCommentClient:
+        def graphql(self, query: str, variables: object = None, retries: int = 3) -> dict[str, Any]:
+            assert "commentEdge { node { id url } }" in query and "\n    comment {" not in query
+            return {"addComment": {"commentEdge": {"node": {"id": "c", "url": "curl"}}}}
+
+    assert add_issue_comment(AddCommentClient(), "i", "正文") == "curl"  # type: ignore[arg-type]
 
     handler = AttachCommentHandler()
     assert handler.handle(None, []) == ATTACH_USAGE
