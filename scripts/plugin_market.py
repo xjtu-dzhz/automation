@@ -166,6 +166,25 @@ def extract_links(text: str) -> list[str]:
     return clean_links(text or "")
 
 
+def release_notes(body: str, limit: int = 1500) -> str:
+    """更新跟帖里给用户看的更新说明：去掉直链那一节、图片和标题井号，转成纯文本。"""
+    kept: list[str] = []
+    skipping = False
+    for line in _normalize_headings(re.sub(r"<!--.*?-->", "", body or "", flags=re.S)).splitlines():
+        heading = HEADING_RE.match(line)
+        if heading:
+            title = heading.group(2).strip().strip("*`_ ").rstrip("：:").strip()
+            skipping = title in LINK_HEADINGS
+            line = title
+        if skipping or any(line.strip().strip("*`_ ").startswith(name) for name in LINK_HEADINGS):
+            continue
+        line = re.sub(r"!\[[^\]]*\]\([^)]*\)|<img[^>]*>", "", line)
+        line = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", line)
+        kept.append(re.sub(r"^(\s*)[*+-]\s+", r"\1· ", line).replace("**", "").replace("`", "").rstrip())
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
 def human_size(size: int) -> str:
     if size < 1024:
         return f"{size} B"
@@ -587,6 +606,8 @@ def plan_update(
         project_url_fallback: str,
         tags: Optional[list[str]],
         featured: Optional[bool],
+        notes: str = "",
+        notes_url: str = "",
 ) -> Plan:
     manifest = package.manifest
     plugin_id = manifest["id"]
@@ -652,6 +673,8 @@ def plan_update(
                     changes.append(f"`{key}`：{_short(old)} → {_short(value)}")
                 entry[key] = value
             entry.setdefault("mirrors", [])
+            # 更新说明跟版本走：这一版没写就清掉上一版的
+            _set_notes(entry, notes, notes_url)
     else:
         entry = {
             "id": plugin_id,
@@ -672,6 +695,7 @@ def plan_update(
             "tags": list(tags or []),
             "iconName": "",
         }
+        _set_notes(entry, notes, notes_url)
 
     if tags is not None:
         entry["tags"] = list(tags)
@@ -729,6 +753,14 @@ def plan_update(
         unchanged=False,
         message=f"Update online market: {plugin_id} v{manifest['version']}",
     )
+
+
+def _set_notes(entry: dict[str, Any], notes: str, notes_url: str) -> None:
+    for key, value in (("notes", notes), ("notesUrl", notes_url if notes else "")):
+        if value:
+            entry[key] = value
+        else:
+            entry.pop(key, None)
 
 
 def _short(value: Any, limit: int = 40) -> str:
@@ -820,6 +852,8 @@ def update_market(
         tags: Optional[list[str]],
         featured: Optional[bool],
         dry_run: bool,
+        notes: str = "",
+        notes_url: str = "",
         retries: int = 3,
 ) -> UpdateResult:
     last_error: Optional[str] = None
@@ -836,7 +870,7 @@ def update_market(
 
         keys = _load_keys(_read_contents(rest, repo, keys_path, branch), keys_path)
         plan = plan_update(
-            raw, index, keys, package, download_url, project_url_fallback, tags, featured
+            raw, index, keys, package, download_url, project_url_fallback, tags, featured, notes, notes_url
         )
         previous = next(
             (item for item in index.get("plugins") or [] if item.get("id") == package.manifest["id"]), None
@@ -983,6 +1017,16 @@ def self_test() -> None:
     assert plan.new_tags == ["新标签"] and plan.key_recorded
     assert plan.keys["top.dzhz.plugin.template"] == "3" * 64
     assert '\n    "新标签"\n  ]' in plan.raw
+
+    # 更新说明：直链那一节不进，跟着版本走
+    notes = release_notes("## v1.0.2\n\n- 修了**闪退**\n- 见[说明](https://e.com)\n\n![图](https://e.com/a.png)\n\n## 插件直链\n\nhttps://e.com/new.zip")
+    assert notes == "v1.0.2\n\n· 修了闪退\n· 见说明"
+    noted = plan_update(raw, index, {}, package, "https://e.com/new.zip", "", None, None, notes, "https://e.com/d#1")
+    written = json.loads(noted.raw)
+    assert written["plugins"][0]["notes"] == notes and written["plugins"][0]["notesUrl"] == "https://e.com/d#1"
+    cleared = plan_update(noted.raw, written, {}, _sample_package(version="1.0.3", code=15, sha="2" * 64),
+                          "https://e.com/n.zip", "", None, None)
+    assert "notes" not in cleared.entry and "notesUrl" not in cleared.entry
 
     # 同 versionCode 同内容：不动
     same = plan_update(raw, index, {package.manifest["id"]: package.key_sha256},

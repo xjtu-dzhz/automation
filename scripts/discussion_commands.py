@@ -1361,6 +1361,7 @@ class MarketLink:
     origin: str                                   # details / parent / latest / post
     author: Optional[str] = None                  # 提供直链的那条评论的作者
     body: str = ""                                # 提供直链的那条评论正文
+    link: str = ""                                # 那条评论的地址
 
     @property
     def from_comment(self) -> bool:
@@ -1398,7 +1399,7 @@ def find_plugin_link(ctx: Context) -> Optional[MarketLink]:
                 "你回复的这条评论里没有「## 插件直链」。请回到对应版本的更新跟帖下面回复，"
                 "或者写成 `/update-market <url>` 直接指定包地址"
             )
-        return MarketLink(links[0], "parent", comment.reply_to_author_login, comment.reply_to_body)
+        return MarketLink(links[0], "parent", comment.reply_to_author_login, comment.reply_to_body, comment.reply_to_url)
 
     # 顶层：退到本帖最新的更新跟帖
     try:
@@ -1416,7 +1417,7 @@ def find_plugin_link(ctx: Context) -> Optional[MarketLink]:
         links = plugin_market.section_links(node.get("body") or "")
         if links:
             author = (node.get("author") or {}).get("login") or None
-            return MarketLink(links[0], "latest", author, node.get("body") or "")
+            return MarketLink(links[0], "latest", author, node.get("body") or "", node.get("url") or "")
 
     links = plugin_market.section_links(discussion.body) or plugin_market.extract_links(discussion.body)
     return MarketLink(links[0], "post") if links else None
@@ -1545,6 +1546,9 @@ class UpdateMarketHandler(CommandHandler):
                 tags=parsed.tags,
                 featured=parsed.featured,
                 dry_run=parsed.dry_run,
+                # 主帖是插件介绍，不当更新说明
+                notes=plugin_market.release_notes(source.body) if source.from_comment else "",
+                notes_url=source.link,
             )
         except plugin_market.MarketError as error:
             raise CommandFailure(str(error)) from None
