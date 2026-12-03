@@ -73,6 +73,7 @@ for _stream in (sys.stdout, sys.stderr):
 # 同目录的在线市场模块；脚本按路径直接跑时 sys.path 里不一定有脚本目录。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plugin_market  # noqa: E402
+from r2_mirror import R2Config  # noqa: E402
 
 # 评论里的时间统一按北京时间展示；固定偏移，避免 runner 缺 tzdata。
 BEIJING = timezone(timedelta(hours=8))
@@ -1534,6 +1535,8 @@ class UpdateMarketHandler(CommandHandler):
 
         market = GitHub(token)
         try:
+            r2 = R2Config.from_env()
+            mirror = r2.for_package(package) if r2 else None
             result = plugin_market.update_market(
                 rest=market.rest,
                 repo=repo,
@@ -1549,6 +1552,7 @@ class UpdateMarketHandler(CommandHandler):
                 # 主帖是插件介绍，不当更新说明
                 notes=plugin_market.release_notes(source.body) if source.from_comment else "",
                 notes_url=source.link,
+                mirror=mirror,
             )
         except plugin_market.MarketError as error:
             raise CommandFailure(str(error)) from None
@@ -1558,6 +1562,9 @@ class UpdateMarketHandler(CommandHandler):
 
         state = "预览" if parsed.dry_run else ("已提交" if result.commit_url else "无改动")
         log(f"/update-market {package.manifest['id']} v{package.manifest['version']}：{state}")
+        if mirror:
+            label = "预览镜像地址" if parsed.dry_run else "R2 镜像已校验"
+            notes.append(f"{label}：{mirror.url}")
         return format_market_reply(result, notes)
 
 

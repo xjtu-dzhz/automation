@@ -11,6 +11,22 @@ dzhz 的默认分支只保留事件入口，用 `uses: xjtu-dzhz/automation/.git
 
 被调用的工作流能拿到调用方传入的密钥，所以入口一律固定到完整 SHA，不用分支或 tag。
 
+## 插件 ZIP 的 R2 镜像（可选）
+
+在宿主的 workflow 中向本仓库的 `discussion-commands.yml` 传入这些配置：
+
+| 类型 | 名称 | 用途 |
+| --- | --- | --- |
+| 输入 | `market_r2_account_id` | Cloudflare 账户 ID |
+| 输入 | `market_r2_bucket` | 存放公开插件 ZIP 的独立 R2 桶 |
+| 输入 | `market_r2_public_url` | 桶的 HTTPS 公开域名，如 `https://plugins.example.com` |
+| Secret | `MARKET_R2_ACCESS_KEY_ID` | 仅授权该桶的 R2 S3 凭证 Access Key ID |
+| Secret | `MARKET_R2_SECRET_ACCESS_KEY` | 同一凭证的 Secret Access Key |
+
+全部留空会沿用原下载方式。启用后，`/update-market` 会先验签、核对公钥和版本，再上传原 ZIP。对象路径为 `plugins/<id>/<versionCode>/<sha256>.zip`，重试不会覆盖已有对象。机器人通过公开域名重新下载并核对 SHA-256，再写入索引。R2 成为主下载地址，原发布直链作为备用。镜像失败时索引不会更新。`--dry-run` 只预览对象地址和索引变更。
+
+上传依赖 runner 上的 AWS CLI v2。生产环境使用桶的自定义域名。R2 只保存已发布的插件包。
+
 ## 自检
 
 ```sh

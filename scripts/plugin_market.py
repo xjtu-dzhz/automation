@@ -74,6 +74,13 @@ class Package:
     key_sha256: str
     files: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    payload: Optional[bytes] = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class MarketMirror:
+    url: str
+    upload: Callable[[], None]
 
 
 @dataclass
@@ -492,6 +499,7 @@ def inspect_package(payload: bytes) -> Package:
         key_sha256=hashlib.sha256(key_der).hexdigest(),
         files=files,
         warnings=warnings,
+        payload=payload,
     )
 
 
@@ -608,6 +616,7 @@ def plan_update(
         featured: Optional[bool],
         notes: str = "",
         notes_url: str = "",
+        mirror_url: str = "",
 ) -> Plan:
     manifest = package.manifest
     plugin_id = manifest["id"]
@@ -622,6 +631,8 @@ def plan_update(
     changes: list[str] = []
     new_tags: list[str] = []
     root_tags = list(index.get("tags") or [])
+    primary_download = mirror_url or download_url
+    same_version = False
 
     pinned = keys.get(plugin_id)
     if pinned is not None and pinned != package.key_sha256:
@@ -663,7 +674,7 @@ def plan_update(
                 "minAppVersionCode": manifest["minAppVersionCode"],
                 "author": manifest["author"]["name"],
                 "authorUrl": manifest["author"]["url"],
-                "download": download_url,
+                "download": primary_download,
                 "sha256": package.sha256,
                 "size": package.size,
             }
@@ -687,7 +698,7 @@ def plan_update(
             "author": manifest["author"]["name"],
             "authorUrl": manifest["author"]["url"],
             "projectUrl": manifest["projectUrl"] or project_url_fallback,
-            "download": download_url,
+            "download": primary_download,
             "mirrors": [],
             "sha256": package.sha256,
             "size": package.size,
@@ -696,6 +707,18 @@ def plan_update(
             "iconName": "",
         }
         _set_notes(entry, notes, notes_url)
+
+    if mirror_url:
+        fallbacks = [download_url]
+        if previous is not None and same_version:
+            fallbacks += [previous.get("download"), *(previous.get("mirrors") or [])]
+            if entry.get("download") != mirror_url:
+                changes.append(f"`download`：{_short(entry.get('download'))} → {_short(mirror_url)}")
+                entry["download"] = mirror_url
+        checked_fallbacks = list(dict.fromkeys(url for url in fallbacks if url and url != mirror_url))
+        if entry.get("mirrors") != checked_fallbacks:
+            changes.append(f"`mirrors`：{_short(entry.get('mirrors'))} → {_short(checked_fallbacks)}")
+            entry["mirrors"] = checked_fallbacks
 
     if tags is not None:
         entry["tags"] = list(tags)
@@ -786,8 +809,8 @@ def _short(value: Any, limit: int = 40) -> str:
 RestCall = Callable[[str, str, Optional[dict[str, Any]]], tuple[int, dict[str, Any]]]
 
 
-def _read_contents(rest: RestCall, repo: str, path: str, branch: str) -> Optional[str]:
-    status, data = rest("GET", f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(branch)}", None)
+def _read_contents(rest: RestCall, repo: str, path: str, ref: str) -> Optional[str]:
+    status, data = rest("GET", f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(ref)}", None)
     if status == 404:
         return None
     if status != 200:
@@ -798,7 +821,9 @@ def _read_contents(rest: RestCall, repo: str, path: str, branch: str) -> Optiona
     return base64.b64decode(data["content"]).decode("utf-8")
 
 
-def push_commit(rest: RestCall, repo: str, branch: str, files: dict[str, str], message: str) -> str:
+def push_commit(
+    rest: RestCall, repo: str, branch: str, head: str, files: dict[str, str], message: str,
+) -> str:
     """用 Git Data API 一次提交多个文件，返回 commit 链接。"""
 
     def call(method: str, path: str, body: Optional[dict[str, Any]], ok: tuple[int, ...]) -> dict[str, Any]:
@@ -808,8 +833,6 @@ def push_commit(rest: RestCall, repo: str, branch: str, files: dict[str, str], m
             raise MarketError(f"{method} {path} 失败（HTTP {status}）{detail}")
         return data
 
-    ref = call("GET", f"/repos/{repo}/git/ref/heads/{branch}", None, (200,))
-    head = ref["object"]["sha"]
     base_tree = call("GET", f"/repos/{repo}/git/commits/{head}", None, (200,))["tree"]["sha"]
 
     entries = []
@@ -855,10 +878,16 @@ def update_market(
         notes: str = "",
         notes_url: str = "",
         retries: int = 3,
+        mirror: Optional[MarketMirror] = None,
 ) -> UpdateResult:
     last_error: Optional[str] = None
+    mirror_verified = False
     for attempt in range(1, retries + 1):
-        raw = _read_contents(rest, repo, index_path, branch)
+        status, ref = rest("GET", f"/repos/{repo}/git/ref/heads/{branch}", None)
+        if status != 200:
+            raise MarketError(f"读取 {repo} 的 {branch} 分支失败（HTTP {status}）")
+        head = ref["object"]["sha"]
+        raw = _read_contents(rest, repo, index_path, head)
         if raw is None:
             raise MarketError(f"{repo} 的 {index_path} 不存在")
         try:
@@ -868,10 +897,14 @@ def update_market(
         if not isinstance(index, dict) or index.get("schema") != MARKET_SCHEMA:
             raise MarketError(f"{index_path} 的 schema 不是 {MARKET_SCHEMA}")
 
-        keys = _load_keys(_read_contents(rest, repo, keys_path, branch), keys_path)
+        keys = _load_keys(_read_contents(rest, repo, keys_path, head), keys_path)
         plan = plan_update(
-            raw, index, keys, package, download_url, project_url_fallback, tags, featured, notes, notes_url
+            raw, index, keys, package, download_url, project_url_fallback, tags, featured, notes, notes_url,
+            mirror_url=mirror.url if mirror else "",
         )
+        if mirror and not dry_run and not mirror_verified:
+            mirror.upload()
+            mirror_verified = True
         previous = next(
             (item for item in index.get("plugins") or [] if item.get("id") == package.manifest["id"]), None
         )
@@ -903,7 +936,7 @@ def update_market(
         if plan.keys_changed:
             files[keys_path] = _dump_keys(plan.keys)
         try:
-            commit_url = push_commit(rest, repo, branch, files, plan.message)
+            commit_url = push_commit(rest, repo, branch, head, files, plan.message)
         except Conflict as error:
             last_error = str(error)
             log(f"第 {attempt} 次提交和别人撞了，重读索引再来：{error}")

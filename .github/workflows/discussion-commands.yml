@@ -25,9 +25,20 @@ on:
       plugin_category:
         default: DIC_kwDORTKuMs4DME9G # 插件开发与发布
         type: string
+      market_r2_account_id:
+        default: ''
+        type: string
+      market_r2_bucket:
+        default: ''
+        type: string
+      market_r2_public_url:
+        default: ''
+        type: string
     secrets:
       FEEDBACK_ADMIN_TOKEN: { required: false }
       MARKET_SYNC_TOKEN: { required: false }
+      MARKET_R2_ACCESS_KEY_ID: { required: false }
+      MARKET_R2_SECRET_ACCESS_KEY: { required: false }
 
 jobs:
   commands:
@@ -49,5 +60,10 @@ jobs:
           ANNOUNCE_CATEGORY: ${{ inputs.announce_category }}
           MARKET_SYNC_TOKEN: ${{ secrets.MARKET_SYNC_TOKEN }}
           MARKET_REPO: ${{ inputs.market_repo }}
+          MARKET_R2_ACCOUNT_ID: ${{ inputs.market_r2_account_id }}
+          MARKET_R2_BUCKET: ${{ inputs.market_r2_bucket }}
+          MARKET_R2_PUBLIC_URL: ${{ inputs.market_r2_public_url }}
+          MARKET_R2_ACCESS_KEY_ID: ${{ secrets.MARKET_R2_ACCESS_KEY_ID }}
+          MARKET_R2_SECRET_ACCESS_KEY: ${{ secrets.MARKET_R2_SECRET_ACCESS_KEY }}
           PLUGIN_CATEGORY: ${{ inputs.plugin_category }}
         run: python3 scripts/discussion_commands.py
