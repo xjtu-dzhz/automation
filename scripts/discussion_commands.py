@@ -1563,7 +1563,7 @@ class UpdateMarketHandler(CommandHandler):
         state = "预览" if parsed.dry_run else ("已提交" if result.commit_url else "无改动")
         log(f"/update-market {package.manifest['id']} v{package.manifest['version']}：{state}")
         if mirror:
-            label = "预览镜像地址" if parsed.dry_run else "R2 镜像已校验"
+            label = "预览镜像地址" if parsed.dry_run else "市场镜像地址"
             notes.append(f"{label}：{mirror.url}")
         return format_market_reply(result, notes)
 

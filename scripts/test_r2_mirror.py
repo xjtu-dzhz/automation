@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from plugin_market import MarketError, MarketMirror, _sample_index, _sample_package, update_market
+from plugin_market import MarketError, MarketMirror, _sample_index, _sample_package, mirror_object_key, update_market
 from r2_mirror import R2Config
 
 
@@ -20,6 +20,7 @@ class MarketTests(unittest.TestCase):
         self.calls = []
         self.head = "first"
         self.conflict = False
+        self.reject_staging = False
         self.index = _sample_index()
         self.keys = {"schema": 1, "plugins": {"top.dzhz.plugin.template": "3" * 64}}
 
@@ -34,6 +35,8 @@ class MarketTests(unittest.TestCase):
         if path.endswith(f"/git/commits/{self.head}"):
             return 200, {"tree": {"sha": "base-tree"}}
         if path.endswith("/git/blobs"):
+            if self.reject_staging:
+                return 403, {"message": "Contents write denied"}
             return 201, {"sha": "blob"}
         if path.endswith("/git/trees"):
             return 201, {"sha": "tree"}
@@ -44,20 +47,25 @@ class MarketTests(unittest.TestCase):
             if self.conflict:
                 self.conflict = False
                 self.head = "second"
+                index = json.loads(self.index)
+                index["plugins"].append({"id": "another.plugin", "name": "Concurrent update"})
+                self.index = json.dumps(index, ensure_ascii=False, indent=2)
+                self.keys["plugins"]["another.plugin"] = "a" * 64
                 return 422, {"message": "Non-fast-forward"}
             return 200, {}
         self.fail((method, path))
 
-    def update(self, upload, *, dry_run=False, package=None):
+    def update(self, upload, *, dry_run=False, package=None, use_mirror=True):
         return update_market(
             rest=self.rest, repo="owner/repo", branch="main", index_path="index.json", keys_path="keys.json",
             package=package or _sample_package(), download_url=SOURCE, project_url_fallback="",
-            tags=None, featured=None, dry_run=dry_run, mirror=MarketMirror(MIRROR, upload),
+            tags=None, featured=None, dry_run=dry_run, mirror=MarketMirror(MIRROR, upload) if use_mirror else None,
         )
 
     def test_mirror_verified_before_commit_and_original_is_retained(self):
         def upload():
-            self.assertTrue(all(call[0] == "GET" for call in self.calls))
+            self.assertTrue(any(method == "POST" and path.endswith("/git/commits") for method, path, _ in self.calls))
+            self.assertTrue(all(call[0] != "PATCH" for call in self.calls))
         result = self.update(upload)
         self.assertEqual(result.entry["download"], MIRROR)
         self.assertEqual(result.entry["mirrors"], [SOURCE])
@@ -68,7 +76,13 @@ class MarketTests(unittest.TestCase):
             raise MarketError("download verification failed")
         with self.assertRaises(MarketError):
             self.update(upload)
-        self.assertTrue(all(call[0] == "GET" for call in self.calls))
+        self.assertTrue(all(call[0] != "PATCH" for call in self.calls))
+
+    def test_github_write_failure_prevents_r2_upload(self):
+        self.reject_staging = True
+        with self.assertRaises(MarketError):
+            self.update(lambda: self.fail("Unexpected R2 upload"))
+        self.assertTrue(all(call[0] != "PATCH" for call in self.calls))
 
     def test_dry_run_and_invalid_packages_do_not_upload(self):
         def upload():
@@ -89,11 +103,67 @@ class MarketTests(unittest.TestCase):
     @patch("plugin_market.time.sleep")
     def test_conflict_keeps_same_uploaded_object_but_uses_new_index_snapshot(self, _sleep):
         self.conflict = True
+        self.keys["plugins"].clear()
         uploaded = []
         self.update(lambda: uploaded.append(True))
         self.assertEqual(uploaded, [True])
         commits = [body for method, path, body in self.calls if method == "POST" and path.endswith("/git/commits")]
         self.assertEqual([body["parents"] for body in commits], [["first"], ["second"]])
+        blobs = [json.loads(body["content"]) for method, path, body in self.calls
+                 if method == "POST" and path.endswith("/git/blobs")]
+        self.assertNotIn("another.plugin", {entry["id"] for entry in blobs[0]["plugins"]})
+        self.assertEqual(blobs[2]["plugins"][-1]["name"], "Concurrent update")
+        self.assertEqual(blobs[3]["plugins"]["another.plugin"], "a" * 64)
+        self.assertEqual(blobs[3]["plugins"]["top.dzhz.plugin.template"], "3" * 64)
+
+    def index_existing_version(self, url, mirrors):
+        index = json.loads(self.index)
+        index["plugins"][0].update(download=url, mirrors=mirrors)
+        self.index = json.dumps(index, ensure_ascii=False, indent=2)
+
+    def test_disabling_r2_restores_verified_source_for_same_version(self):
+        package = _sample_package(version="1.0.1", code=13, sha="0" * 64)
+        old_mirror = f"https://plugins.example.com/{mirror_object_key(package)}"
+        other = "https://example.com/current.zip"
+        self.index_existing_version(old_mirror, [SOURCE, old_mirror, other])
+        result = self.update(None, package=package, use_mirror=False)
+        self.assertEqual(result.entry["download"], SOURCE)
+        self.assertEqual(result.entry["mirrors"], [other])
+
+    def test_disabling_r2_clears_previous_version_fallbacks(self):
+        package = _sample_package(version="1.0.1", code=13, sha="0" * 64)
+        old_mirror = f"https://plugins.example.com/{mirror_object_key(package)}"
+        self.index_existing_version(old_mirror, ["https://example.com/old.zip"])
+        result = self.update(None, use_mirror=False)
+        self.assertEqual(result.entry["download"], SOURCE)
+        self.assertEqual(result.entry["mirrors"], [])
+
+    def test_disabling_r2_keeps_same_version_manual_fallbacks(self):
+        package = _sample_package(version="1.0.1", code=13, sha="0" * 64)
+        fallbacks = ["https://example.com/current.zip"]
+        self.index_existing_version(SOURCE, fallbacks)
+        result = self.update(None, package=package, use_mirror=False)
+        self.assertTrue(result.unchanged)
+        self.assertEqual(result.entry["mirrors"], fallbacks)
+
+    def test_existing_mirror_is_not_uploaded_for_noop_or_key_only_update(self):
+        package = _sample_package(version="1.0.1", code=13, sha="0" * 64)
+        self.index_existing_version(MIRROR, [SOURCE])
+
+        def upload():
+            self.fail("Unexpected R2 upload")
+
+        self.assertTrue(self.update(upload, package=package).unchanged)
+        self.assertTrue(all(call[0] == "GET" for call in self.calls))
+
+        self.keys["plugins"].clear()
+        self.calls.clear()
+        result = self.update(upload, package=package)
+        self.assertTrue(result.unchanged)
+        self.assertTrue(result.key_recorded)
+        blobs = [json.loads(body["content"]) for method, path, body in self.calls
+                 if method == "POST" and path.endswith("/git/blobs")]
+        self.assertEqual(blobs, [{"schema": 1, "plugins": {"top.dzhz.plugin.template": "3" * 64}}])
 
 
 class R2Tests(unittest.TestCase):

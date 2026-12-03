@@ -11,7 +11,7 @@ import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from plugin_market import MarketError, MarketMirror, Package, fetch_bytes
+from plugin_market import MarketError, MarketMirror, Package, fetch_bytes, mirror_object_key
 
 
 @dataclass(frozen=True)
@@ -40,8 +40,7 @@ class R2Config:
         return cls(account_id, bucket, public_url.rstrip("/"), access_key_id, secret_key)
 
     def for_package(self, package: Package) -> MarketMirror:
-        plugin = package.manifest
-        key = f"plugins/{plugin['id']}/{plugin['versionCode']}/{package.sha256}.zip"
+        key = mirror_object_key(package)
         url = f"{self.public_url}/{key}"
         return MarketMirror(url, lambda: self.upload_and_verify(key, url, package))
 
