@@ -18,9 +18,12 @@ MIRROR = "https://plugins.example.com/plugins/top.dzhz.plugin.template/14/exampl
 class MarketTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
+        self.staged = {}
+        self.pending = {}
         self.head = "first"
         self.conflict = False
         self.reject_staging = False
+        self.reject_ref = False
         self.index = _sample_index()
         self.keys = {"schema": 1, "plugins": {"top.dzhz.plugin.template": "3" * 64}}
 
@@ -37,13 +40,19 @@ class MarketTests(unittest.TestCase):
         if path.endswith("/git/blobs"):
             if self.reject_staging:
                 return 403, {"message": "Contents write denied"}
-            return 201, {"sha": "blob"}
+            self.staged[len(self.calls)] = json.loads(body["content"])
+            return 201, {"sha": len(self.calls)}
         if path.endswith("/git/trees"):
             return 201, {"sha": "tree"}
         if path.endswith("/git/commits"):
             self.assertEqual(body["parents"], [self.head])
-            return 201, {"sha": f"from-{self.head}"}
+            commit = f"from-{self.head}"
+            self.pending[commit] = list(self.staged.values())
+            self.staged.clear()
+            return 201, {"sha": commit}
         if method == "PATCH" and "/git/refs/heads/" in path:
+            if self.reject_ref:
+                return 403, {"message": "Branch write denied"}
             if self.conflict:
                 self.conflict = False
                 self.head = "second"
@@ -52,37 +61,52 @@ class MarketTests(unittest.TestCase):
                 self.index = json.dumps(index, ensure_ascii=False, indent=2)
                 self.keys["plugins"]["another.plugin"] = "a" * 64
                 return 422, {"message": "Non-fast-forward"}
+            for item in self.pending.pop(body["sha"]):
+                if isinstance(item["plugins"], list):
+                    self.index = json.dumps(item, ensure_ascii=False, indent=2)
+                else:
+                    self.keys = item
+            self.head = body["sha"]
             return 200, {}
         self.fail((method, path))
 
-    def update(self, upload, *, dry_run=False, package=None, use_mirror=True):
+    def update(self, upload, *, dry_run=False, package=None, use_mirror=True, repair_mirror=False):
         return update_market(
             rest=self.rest, repo="owner/repo", branch="main", index_path="index.json", keys_path="keys.json",
             package=package or _sample_package(), download_url=SOURCE, project_url_fallback="",
             tags=None, featured=None, dry_run=dry_run, mirror=MarketMirror(MIRROR, upload) if use_mirror else None,
+            repair_mirror=repair_mirror,
         )
 
     def test_mirror_verified_before_commit_and_original_is_retained(self):
         def upload():
-            self.assertTrue(any(method == "POST" and path.endswith("/git/commits") for method, path, _ in self.calls))
-            self.assertTrue(all(call[0] != "PATCH" for call in self.calls))
+            self.assertEqual(json.loads(self.index)["plugins"][0]["download"], SOURCE)
+            self.assertEqual(json.loads(self.index)["plugins"][0]["versionCode"], 14)
+            self.assertTrue(any(method == "PATCH" for method, _, _ in self.calls))
         result = self.update(upload)
         self.assertEqual(result.entry["download"], MIRROR)
         self.assertEqual(result.entry["mirrors"], [SOURCE])
         self.assertTrue(any(call[0] == "PATCH" for call in self.calls))
 
-    def test_mirror_failure_does_not_write_index(self):
+    def test_mirror_failure_keeps_verified_source_in_index(self):
         def upload():
             raise MarketError("download verification failed")
         with self.assertRaises(MarketError):
             self.update(upload)
-        self.assertTrue(all(call[0] != "PATCH" for call in self.calls))
+        self.assertEqual(json.loads(self.index)["plugins"][0]["download"], SOURCE)
+        self.assertEqual(sum(method == "PATCH" for method, _, _ in self.calls), 1)
 
     def test_github_write_failure_prevents_r2_upload(self):
         self.reject_staging = True
         with self.assertRaises(MarketError):
             self.update(lambda: self.fail("Unexpected R2 upload"))
         self.assertTrue(all(call[0] != "PATCH" for call in self.calls))
+
+    def test_branch_protection_prevents_r2_upload(self):
+        self.reject_ref = True
+        with self.assertRaises(MarketError):
+            self.update(lambda: self.fail("Unexpected R2 upload"))
+        self.assertEqual(json.loads(self.index)["plugins"][0]["versionCode"], 13)
 
     def test_dry_run_and_invalid_packages_do_not_upload(self):
         def upload():
@@ -102,19 +126,20 @@ class MarketTests(unittest.TestCase):
 
     @patch("plugin_market.time.sleep")
     def test_conflict_keeps_same_uploaded_object_but_uses_new_index_snapshot(self, _sleep):
-        self.conflict = True
         self.keys["plugins"].clear()
         uploaded = []
-        self.update(lambda: uploaded.append(True))
+
+        def upload():
+            uploaded.append(True)
+            self.conflict = True
+
+        self.update(upload)
         self.assertEqual(uploaded, [True])
         commits = [body for method, path, body in self.calls if method == "POST" and path.endswith("/git/commits")]
-        self.assertEqual([body["parents"] for body in commits], [["first"], ["second"]])
-        blobs = [json.loads(body["content"]) for method, path, body in self.calls
-                 if method == "POST" and path.endswith("/git/blobs")]
-        self.assertNotIn("another.plugin", {entry["id"] for entry in blobs[0]["plugins"]})
-        self.assertEqual(blobs[2]["plugins"][-1]["name"], "Concurrent update")
-        self.assertEqual(blobs[3]["plugins"]["another.plugin"], "a" * 64)
-        self.assertEqual(blobs[3]["plugins"]["top.dzhz.plugin.template"], "3" * 64)
+        self.assertEqual([body["parents"] for body in commits], [["first"], ["from-first"], ["second"]])
+        self.assertEqual(json.loads(self.index)["plugins"][-1]["name"], "Concurrent update")
+        self.assertEqual(self.keys["plugins"]["another.plugin"], "a" * 64)
+        self.assertEqual(self.keys["plugins"]["top.dzhz.plugin.template"], "3" * 64)
 
     def index_existing_version(self, url, mirrors):
         index = json.loads(self.index)
@@ -164,6 +189,15 @@ class MarketTests(unittest.TestCase):
         blobs = [json.loads(body["content"]) for method, path, body in self.calls
                  if method == "POST" and path.endswith("/git/blobs")]
         self.assertEqual(blobs, [{"schema": 1, "plugins": {"top.dzhz.plugin.template": "3" * 64}}])
+
+
+    def test_explicit_repair_reuploads_existing_mirror_without_changing_index(self):
+        package = _sample_package(version="1.0.1", code=13, sha="0" * 64)
+        self.index_existing_version(MIRROR, [SOURCE])
+        uploaded = []
+        self.assertTrue(self.update(lambda: uploaded.append(True), package=package, repair_mirror=True).unchanged)
+        self.assertEqual(uploaded, [True])
+        self.assertTrue(all(method == "GET" for method, _, _ in self.calls))
 
 
 class R2Tests(unittest.TestCase):

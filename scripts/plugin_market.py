@@ -625,6 +625,7 @@ def plan_update(
         notes: str = "",
         notes_url: str = "",
         mirror_url: str = "",
+        restore_source: bool = True,
 ) -> Plan:
     manifest = package.manifest
     plugin_id = manifest["id"]
@@ -722,7 +723,7 @@ def plan_update(
             fallbacks += [previous.get("download"), *(previous.get("mirrors") or [])]
         entry["download"] = mirror_url
         entry["mirrors"] = list(dict.fromkeys(url for url in fallbacks if url and url != mirror_url))
-    elif (same_version and _is_managed_mirror(entry.get("download") or "", package)
+    elif (restore_source and same_version and _is_managed_mirror(entry.get("download") or "", package)
           and not _is_managed_mirror(download_url, package)):
         entry["download"] = download_url
         entry["mirrors"] = [
@@ -880,6 +881,39 @@ def push_commit(
 
 
 def update_market(
+    *,
+    dry_run: bool,
+    mirror: Optional[MarketMirror] = None,
+    repair_mirror: bool = False,
+    **options: Any,
+) -> UpdateResult:
+    if repair_mirror and mirror is None:
+        raise MarketError("修复镜像需要先配置 R2。")
+    if mirror is None or dry_run:
+        return _update_market(dry_run=dry_run, mirror=mirror, **options)
+
+    # GitHub 必须先接受原始下载地址和签名公钥。镜像失败时，这条索引仍可用。
+    source = _update_market(dry_run=False, restore_source=False, **options)
+    try:
+        result = _update_market(dry_run=False, mirror=mirror, repair_mirror=repair_mirror, **options)
+    except MarketError as error:
+        if source.commit_url and source.entry["download"] == options["download_url"]:
+            raise MarketError(
+                f"原发布地址已写入市场索引（{source.commit_url}）。R2 镜像未启用：{error}"
+            ) from None
+        raise
+    return replace(
+        result,
+        previous=source.previous,
+        changes=source.changes + result.changes,
+        new_tags=source.new_tags + result.new_tags,
+        key_recorded=source.key_recorded or result.key_recorded,
+        unchanged=source.unchanged and result.unchanged,
+        commit_url=result.commit_url or source.commit_url,
+    )
+
+
+def _update_market(
         *,
         rest: RestCall,
         repo: str,
@@ -896,6 +930,8 @@ def update_market(
         notes_url: str = "",
         retries: int = 3,
         mirror: Optional[MarketMirror] = None,
+        repair_mirror: bool = False,
+        restore_source: bool = True,
 ) -> UpdateResult:
     last_error: Optional[str] = None
     mirror_verified = False
@@ -930,6 +966,7 @@ def update_market(
         plan = plan_update(
             raw, index, keys, package, download_url, project_url_fallback, tags, featured, notes, notes_url,
             mirror_url=mirror.url if mirror else "",
+            restore_source=restore_source,
         )
         previous = next(
             (item for item in index.get("plugins") or [] if item.get("id") == package.manifest["id"]), None
@@ -944,6 +981,8 @@ def update_market(
         # 版本没变但第一次记钥匙时也只提交钉表；dry-run 什么都不写。
         needs_commit = not plan.unchanged or plan.keys_changed
         if dry_run or not needs_commit:
+            if not dry_run and repair_mirror and mirror:
+                mirror.upload()
             return UpdateResult(
                 entry=plan.entry,
                 package=package,
@@ -961,11 +1000,13 @@ def update_market(
             files[index_path] = plan.raw
         if plan.keys_changed:
             files[keys_path] = _dump_keys(plan.keys)
-        new_mirror = mirror is not None and not mirror_verified and (previous or {}).get("download") != mirror.url
+        needs_mirror = mirror is not None and not mirror_verified and (
+            repair_mirror or (previous or {}).get("download") != mirror.url
+        )
         try:
             commit_url = push_commit(
                 rest, repo, branch, head, files, plan.message,
-                before_publish=(lambda: ensure_mirror(head)) if new_mirror else None,
+                before_publish=(lambda: ensure_mirror(head)) if needs_mirror else None,
             )
         except Conflict as error:
             last_error = str(error)
