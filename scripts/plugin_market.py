@@ -74,6 +74,21 @@ class Package:
     key_sha256: str
     files: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    payload: Optional[bytes] = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class MarketMirror:
+    url: str
+    upload: Callable[[], None]
+
+
+def mirror_object_key(package: Package) -> str:
+    return f"plugins/{package.manifest['id']}/{package.manifest['versionCode']}/{package.sha256}.zip"
+
+
+def _is_managed_mirror(url: str, package: Package) -> bool:
+    return urllib.parse.urlsplit(url).path == f"/{mirror_object_key(package)}"
 
 
 @dataclass
@@ -492,6 +507,7 @@ def inspect_package(payload: bytes) -> Package:
         key_sha256=hashlib.sha256(key_der).hexdigest(),
         files=files,
         warnings=warnings,
+        payload=payload,
     )
 
 
@@ -608,6 +624,8 @@ def plan_update(
         featured: Optional[bool],
         notes: str = "",
         notes_url: str = "",
+        mirror_url: str = "",
+        restore_source: bool = True,
 ) -> Plan:
     manifest = package.manifest
     plugin_id = manifest["id"]
@@ -622,6 +640,8 @@ def plan_update(
     changes: list[str] = []
     new_tags: list[str] = []
     root_tags = list(index.get("tags") or [])
+    primary_download = mirror_url or download_url
+    same_version = False
 
     pinned = keys.get(plugin_id)
     if pinned is not None and pinned != package.key_sha256:
@@ -663,7 +683,7 @@ def plan_update(
                 "minAppVersionCode": manifest["minAppVersionCode"],
                 "author": manifest["author"]["name"],
                 "authorUrl": manifest["author"]["url"],
-                "download": download_url,
+                "download": primary_download,
                 "sha256": package.sha256,
                 "size": package.size,
             }
@@ -672,7 +692,7 @@ def plan_update(
                 if old != value:
                     changes.append(f"`{key}`：{_short(old)} → {_short(value)}")
                 entry[key] = value
-            entry.setdefault("mirrors", [])
+            entry["mirrors"] = []
             # 更新说明跟版本走：这一版没写就清掉上一版的
             _set_notes(entry, notes, notes_url)
     else:
@@ -687,7 +707,7 @@ def plan_update(
             "author": manifest["author"]["name"],
             "authorUrl": manifest["author"]["url"],
             "projectUrl": manifest["projectUrl"] or project_url_fallback,
-            "download": download_url,
+            "download": primary_download,
             "mirrors": [],
             "sha256": package.sha256,
             "size": package.size,
@@ -696,6 +716,24 @@ def plan_update(
             "iconName": "",
         }
         _set_notes(entry, notes, notes_url)
+
+    if mirror_url:
+        fallbacks = [download_url]
+        if previous is not None and same_version:
+            fallbacks += [previous.get("download"), *(previous.get("mirrors") or [])]
+        entry["download"] = mirror_url
+        entry["mirrors"] = list(dict.fromkeys(url for url in fallbacks if url and url != mirror_url))
+    elif (restore_source and same_version and _is_managed_mirror(entry.get("download") or "", package)
+          and not _is_managed_mirror(download_url, package)):
+        entry["download"] = download_url
+        entry["mirrors"] = [
+            url for url in (entry.get("mirrors") or [])
+            if url != download_url and not _is_managed_mirror(url, package)
+        ]
+    if previous is not None:
+        for key in ("download", "mirrors"):
+            if previous.get(key) != entry.get(key) and (key != "download" or same_version):
+                changes.append(f"`{key}`：{_short(previous.get(key))} → {_short(entry.get(key))}")
 
     if tags is not None:
         entry["tags"] = list(tags)
@@ -786,8 +824,8 @@ def _short(value: Any, limit: int = 40) -> str:
 RestCall = Callable[[str, str, Optional[dict[str, Any]]], tuple[int, dict[str, Any]]]
 
 
-def _read_contents(rest: RestCall, repo: str, path: str, branch: str) -> Optional[str]:
-    status, data = rest("GET", f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(branch)}", None)
+def _read_contents(rest: RestCall, repo: str, path: str, ref: str) -> Optional[str]:
+    status, data = rest("GET", f"/repos/{repo}/contents/{path}?ref={urllib.parse.quote(ref)}", None)
     if status == 404:
         return None
     if status != 200:
@@ -798,7 +836,10 @@ def _read_contents(rest: RestCall, repo: str, path: str, branch: str) -> Optiona
     return base64.b64decode(data["content"]).decode("utf-8")
 
 
-def push_commit(rest: RestCall, repo: str, branch: str, files: dict[str, str], message: str) -> str:
+def push_commit(
+    rest: RestCall, repo: str, branch: str, head: str, files: dict[str, str], message: str,
+    before_publish: Optional[Callable[[], None]] = None,
+) -> str:
     """用 Git Data API 一次提交多个文件，返回 commit 链接。"""
 
     def call(method: str, path: str, body: Optional[dict[str, Any]], ok: tuple[int, ...]) -> dict[str, Any]:
@@ -808,8 +849,6 @@ def push_commit(rest: RestCall, repo: str, branch: str, files: dict[str, str], m
             raise MarketError(f"{method} {path} 失败（HTTP {status}）{detail}")
         return data
 
-    ref = call("GET", f"/repos/{repo}/git/ref/heads/{branch}", None, (200,))
-    head = ref["object"]["sha"]
     base_tree = call("GET", f"/repos/{repo}/git/commits/{head}", None, (200,))["tree"]["sha"]
 
     entries = []
@@ -828,6 +867,8 @@ def push_commit(rest: RestCall, repo: str, branch: str, files: dict[str, str], m
         {"message": message, "tree": tree["sha"], "parents": [head], "author": author, "committer": author},
         (201,),
     )
+    if before_publish is not None:
+        before_publish()
     status, data = rest(
         "PATCH", f"/repos/{repo}/git/refs/heads/{branch}", {"sha": created["sha"], "force": False}
     )
@@ -840,6 +881,39 @@ def push_commit(rest: RestCall, repo: str, branch: str, files: dict[str, str], m
 
 
 def update_market(
+    *,
+    dry_run: bool,
+    mirror: Optional[MarketMirror] = None,
+    repair_mirror: bool = False,
+    **options: Any,
+) -> UpdateResult:
+    if repair_mirror and mirror is None:
+        raise MarketError("修复镜像需要先配置 R2。")
+    if mirror is None or dry_run:
+        return _update_market(dry_run=dry_run, mirror=mirror, **options)
+
+    # GitHub 必须先接受原始下载地址和签名公钥。镜像失败时，这条索引仍可用。
+    source = _update_market(dry_run=False, restore_source=False, **options)
+    try:
+        result = _update_market(dry_run=False, mirror=mirror, repair_mirror=repair_mirror, **options)
+    except MarketError as error:
+        if source.commit_url and source.entry["download"] == options["download_url"]:
+            raise MarketError(
+                f"原发布地址已写入市场索引（{source.commit_url}）。R2 镜像未启用：{error}"
+            ) from None
+        raise
+    return replace(
+        result,
+        previous=source.previous,
+        changes=source.changes + result.changes,
+        new_tags=source.new_tags + result.new_tags,
+        key_recorded=source.key_recorded or result.key_recorded,
+        unchanged=source.unchanged and result.unchanged,
+        commit_url=result.commit_url or source.commit_url,
+    )
+
+
+def _update_market(
         *,
         rest: RestCall,
         repo: str,
@@ -855,10 +929,30 @@ def update_market(
         notes: str = "",
         notes_url: str = "",
         retries: int = 3,
+        mirror: Optional[MarketMirror] = None,
+        repair_mirror: bool = False,
+        restore_source: bool = True,
 ) -> UpdateResult:
     last_error: Optional[str] = None
+    mirror_verified = False
+
+    def ensure_mirror(expected_head: str) -> None:
+        nonlocal mirror_verified
+        assert mirror is not None
+        status, ref = rest("GET", f"/repos/{repo}/git/ref/heads/{branch}", None)
+        if status != 200:
+            raise MarketError(f"上传前复查 {repo} 的 {branch} 分支失败（HTTP {status}）")
+        if ref["object"]["sha"] != expected_head:
+            raise Conflict("分支已推进，跳过这次镜像上传")
+        mirror.upload()
+        mirror_verified = True
+
     for attempt in range(1, retries + 1):
-        raw = _read_contents(rest, repo, index_path, branch)
+        status, ref = rest("GET", f"/repos/{repo}/git/ref/heads/{branch}", None)
+        if status != 200:
+            raise MarketError(f"读取 {repo} 的 {branch} 分支失败（HTTP {status}）")
+        head = ref["object"]["sha"]
+        raw = _read_contents(rest, repo, index_path, head)
         if raw is None:
             raise MarketError(f"{repo} 的 {index_path} 不存在")
         try:
@@ -868,9 +962,11 @@ def update_market(
         if not isinstance(index, dict) or index.get("schema") != MARKET_SCHEMA:
             raise MarketError(f"{index_path} 的 schema 不是 {MARKET_SCHEMA}")
 
-        keys = _load_keys(_read_contents(rest, repo, keys_path, branch), keys_path)
+        keys = _load_keys(_read_contents(rest, repo, keys_path, head), keys_path)
         plan = plan_update(
-            raw, index, keys, package, download_url, project_url_fallback, tags, featured, notes, notes_url
+            raw, index, keys, package, download_url, project_url_fallback, tags, featured, notes, notes_url,
+            mirror_url=mirror.url if mirror else "",
+            restore_source=restore_source,
         )
         previous = next(
             (item for item in index.get("plugins") or [] if item.get("id") == package.manifest["id"]), None
@@ -885,6 +981,8 @@ def update_market(
         # 版本没变但第一次记钥匙时也只提交钉表；dry-run 什么都不写。
         needs_commit = not plan.unchanged or plan.keys_changed
         if dry_run or not needs_commit:
+            if not dry_run and repair_mirror and mirror:
+                mirror.upload()
             return UpdateResult(
                 entry=plan.entry,
                 package=package,
@@ -902,8 +1000,14 @@ def update_market(
             files[index_path] = plan.raw
         if plan.keys_changed:
             files[keys_path] = _dump_keys(plan.keys)
+        needs_mirror = mirror is not None and not mirror_verified and (
+            repair_mirror or (previous or {}).get("download") != mirror.url
+        )
         try:
-            commit_url = push_commit(rest, repo, branch, files, plan.message)
+            commit_url = push_commit(
+                rest, repo, branch, head, files, plan.message,
+                before_publish=(lambda: ensure_mirror(head)) if needs_mirror else None,
+            )
         except Conflict as error:
             last_error = str(error)
             log(f"第 {attempt} 次提交和别人撞了，重读索引再来：{error}")

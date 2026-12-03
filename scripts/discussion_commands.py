@@ -29,7 +29,7 @@
 * 立即统计投票：公告分类的投票帖里发 → 派发 announce.yml 只统计这一帖并更新「📊 投票结果」；
   #213 新功能投票总楼里回复某一楼 → 派发 vote-tally.yml 只统计那一楼。本脚本只派发，不碰票数。
 
-    /update-market [url] [--tags a,b] [--featured|--no-featured] [--dry-run]
+    /update-market [url] [--tags a,b] [--featured|--no-featured] [--repair-mirror] [--dry-run]
 
 * 只收 「插件开发与发布」分类的帖子，需要仓库 admin 权限；
 * 下载插件 zip（只认 https、挡内网地址、限 32 MB），验 ECDSA P-256 签名、核对 files[] 清单，
@@ -73,6 +73,7 @@ for _stream in (sys.stdout, sys.stderr):
 # 同目录的在线市场模块；脚本按路径直接跑时 sys.path 里不一定有脚本目录。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plugin_market  # noqa: E402
+from r2_mirror import R2Config  # noqa: E402
 
 # 评论里的时间统一按北京时间展示；固定偏移，避免 runner 缺 tzdata。
 BEIJING = timezone(timedelta(hours=8))
@@ -1286,13 +1287,14 @@ MARKET_PUBLIC_URL = "https://dzhz.top/plugin-market.json"
 
 UPDATE_MARKET_USAGE = """用法：
 
-`/update-market [url] [--tags a,b] [--featured|--no-featured] [--dry-run]`
+`/update-market [url] [--tags a,b] [--featured|--no-featured] [--repair-mirror] [--dry-run]`
 
 - 位置：**推荐在对应版本的更新跟帖下面回复**。这时直链只取被回复的评论，还会核对标题里的版本号
 - 顶层也能跑，但会退到「本帖最新的更新跟帖 / 主帖」取直链，并回帖提醒一次
 - `url`：插件包的 https 直链，写明了就优先用（命令下方空一行也可以）
 - `--tags`：覆盖这个插件的标签（逗号隔开），根 `tags` 里没有的会一起加进去；`--tags -` 清空
 - `--featured` / `--no-featured`：改精选状态，不写就保持原样
+- `--repair-mirror`：用已校验的原始 ZIP 修复或复验该版本的 R2 对象
 - `--dry-run`：只下载校验、回帖预览，不提交索引
 - 只收 「插件开发与发布」分类的帖子；索引写进 dzhz-server，需要 admin 权限"""
 
@@ -1303,6 +1305,7 @@ class UpdateMarketArgs:
     tags: Optional[list[str]] = None
     featured: Optional[bool] = None
     dry_run: bool = False
+    repair_mirror: bool = False
 
 
 def parse_tags_arg(value: str) -> list[str]:
@@ -1332,6 +1335,8 @@ def parse_update_market(args: list[str]) -> UpdateMarketArgs:
         arg = args[index]
         if arg in ("--dry-run", "-n"):
             parsed.dry_run = True
+        elif arg == "--repair-mirror":
+            parsed.repair_mirror = True
         elif arg == "--featured":
             parsed.featured = True
         elif arg in ("--no-featured", "--unfeatured"):
@@ -1534,6 +1539,8 @@ class UpdateMarketHandler(CommandHandler):
 
         market = GitHub(token)
         try:
+            r2 = R2Config.from_env()
+            mirror = r2.for_package(package) if r2 else None
             result = plugin_market.update_market(
                 rest=market.rest,
                 repo=repo,
@@ -1549,6 +1556,8 @@ class UpdateMarketHandler(CommandHandler):
                 # 主帖是插件介绍，不当更新说明
                 notes=plugin_market.release_notes(source.body) if source.from_comment else "",
                 notes_url=source.link,
+                mirror=mirror,
+                repair_mirror=parsed.repair_mirror,
             )
         except plugin_market.MarketError as error:
             raise CommandFailure(str(error)) from None
@@ -1558,6 +1567,9 @@ class UpdateMarketHandler(CommandHandler):
 
         state = "预览" if parsed.dry_run else ("已提交" if result.commit_url else "无改动")
         log(f"/update-market {package.manifest['id']} v{package.manifest['version']}：{state}")
+        if mirror:
+            label = "预览镜像地址" if parsed.dry_run else "市场镜像地址"
+            notes.append(f"{label}：{mirror.url}")
         return format_market_reply(result, notes)
 
 
