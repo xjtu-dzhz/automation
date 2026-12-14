@@ -26,8 +26,8 @@
 
     /tally
 
-* 立即统计投票：公告分类的投票帖里发 → 派发 announce.yml 只统计这一帖并更新「📊 投票结果」；
-  #213 新功能投票总楼里回复某一楼 → 派发 vote-tally.yml 只统计那一楼。本脚本只派发，不碰票数。
+* 立即统计投票：#213 新功能投票总楼里回复某一楼 → 派发 vote-tally.yml 只统计那一楼。本脚本只派发，不碰票数。
+  公告分类的投票帖不再统计（票数在 App 里实时显示），在那里发只回一句说明。
 
     /update-market [url] [--tags a,b] [--featured|--no-featured] [--repair-mirror] [--dry-run]
 
@@ -1241,11 +1241,13 @@ VOTE_FLOOR_DISCUSSION = 213  # vote_tally.py 的 DISCUSSION_NUMBER
 
 
 class TallyHandler(CommandHandler):
-    """`/tally`：立即统计投票。只负责派发，统计、回帖、发布都在原有工作流里做：
-    公告分类的投票帖 → announce.yml（poll 模式，只统计这一帖）；#213 某一楼 → vote-tally.yml（只统计那一楼）。"""
+    """`/tally`：#213 新功能投票总楼的某一楼 → 派发 vote-tally.yml（只统计那一楼）。只负责派发。
+
+    公告分类的投票帖不再统计：App 从反馈后端实时读票数，讨论区不公布结果，dzhz 的 announce.yml
+    也去掉了 workflow_dispatch。在那里发 `/tally` 只回一句说明，不派发（派发会因为没有手动触发而失败）。"""
 
     name = "/tally"
-    usage = "在公告分类的投票帖里发 `/tally`；或在 #213 新功能投票总楼的某一楼里回复 `/tally`。"
+    usage = "在 #213 新功能投票总楼的某一楼里回复 `/tally`。"
 
     def handle(self, ctx: Context, args: list[str]) -> str:
         c = ctx.comment
@@ -1255,16 +1257,9 @@ class TallyHandler(CommandHandler):
                 raise CommandFailure("在要统计的那一楼里回复 `/tally`")
             self.dispatch(ctx, "vote-tally.yml", {"comment_id": str(c.reply_to_id)})
             return "已开始统计这一楼，结论稍后回复在本楼。"
-        if not d.in_category(os.environ.get("ANNOUNCE_CATEGORY") or "通知公告"):
-            raise CommandFailure(f"只能在公告分类的投票帖或 #{VOTE_FLOOR_DISCUSSION} 投票总楼里用")
-        if d.closed:
-            raise CommandFailure("帖子已关闭，投票已从 App 撤下")
-        import announce  # 用到才加载：复用它的表单解析
-
-        if not (announce.sections(d.body) or {}).get("投票选项", "").strip():
-            raise CommandFailure("这帖不是投票（「投票选项」是空的）")
-        self.dispatch(ctx, "announce.yml", {"poll": str(d.number)})
-        return "已开始统计，约 1 分钟后帖子里「📊 投票结果」那条回复会更新，App 刷新公告后也能看到。"
+        if d.in_category(os.environ.get("ANNOUNCE_CATEGORY") or "通知公告"):
+            raise CommandFailure("公告投票的结果在 App 里实时显示，讨论区不再统计")
+        raise CommandFailure(f"只能在 #{VOTE_FLOOR_DISCUSSION} 投票总楼的某一楼里用")
 
     @staticmethod
     def dispatch(ctx: Context, workflow: str, inputs: dict[str, str]) -> None:
