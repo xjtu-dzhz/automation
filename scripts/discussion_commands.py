@@ -107,6 +107,14 @@ MANAGED_LABELS = frozenset(
 
 TITLE_PREFIX = {"bug": "[Bug]", "feature": "[功能]"}
 TITLE_PREFIX_RE = re.compile(r"^\s*\[(?:bug|功能|feature)\]\s*", re.IGNORECASE)
+# 取标题时剥掉的非文字内容：截图（<img>、![](...)）、HTML 注释、常见排版标签。
+# 标签名单列死：正文里的 `List<String>` 这类泛型不能当标签剥掉。
+TITLE_MEDIA_RE = re.compile(r"<img\b[^>]*>|!\[[^\]]*\]\([^)]*\)|<!--.*?-->", re.IGNORECASE)
+TITLE_TAG_RE = re.compile(
+    r"</?(?:a|b|i|p|br|em|div|span|sub|sup|kbd|code|strong|details|summary|video|picture|source)\b[^>]*>",
+    re.IGNORECASE,
+)
+BARE_URL_RE = re.compile(r"^<?https?://\S+>?$")
 COMMAND_RE = re.compile(r"^[ \t]*(/[A-Za-z][A-Za-z0-9-]*)(?:[ \t]+(.*))?$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
 
@@ -631,14 +639,23 @@ def split_leading_quote(text: str) -> tuple[str, str]:
 
 
 def first_content_line(body: str) -> str:
+    """正文里第一行真正的文字：跳过截图、HTML 注释与标签、代码块、单独一行的链接。"""
+    in_fence = False
     for line in body.splitlines():
         text = line.strip()
-        if not text:
+        if text.startswith(("```", "~~~")):
+            in_fence = not in_fence
             continue
+        if in_fence:
+            continue
+        text = TITLE_MEDIA_RE.sub("", text)
+        text = TITLE_TAG_RE.sub("", text).strip()
         text = re.sub(r"^#{1,6}\s*", "", text)
         text = re.sub(r"^(?:[-*+]|\d+[.)])\s+", "", text)
-        text = re.sub(r"^>\s*", "", text)
-        return text.strip()
+        text = re.sub(r"^>\s*", "", text).strip()
+        if not text or BARE_URL_RE.match(text):
+            continue
+        return text
     return ""
 
 
@@ -1816,6 +1833,16 @@ def self_test() -> None:
     assert source.key == "discussioncomment-9" and source.content == "父评论正文"
 
     assert issue_title("bug", "[Bug] 闪退", "fallback") == "[Bug] 闪退"
+    # 父评论第一行是截图时，标题取截图后面的文字（dzhz #982、#983）
+    shot = '<img width="1200" height="2608" alt="MVIMG_1" src="https://github.com/user-attachments/assets/x" />'
+    assert first_content_line(f"{shot}\n打开页面的底栏动画有问题") == "打开页面的底栏动画有问题"
+    assert first_content_line(f"{shot}大家常问文本被截断") == "大家常问文本被截断"
+    assert first_content_line("![截图](https://x/y.png)\n\n顶部要叠渐变") == "顶部要叠渐变"
+    assert first_content_line("<!-- note -->\nhttps://x/y.png\n```\ncode\n```\n真正的标题") == "真正的标题"
+    assert first_content_line("<p align=center><img src=x></p>\n- 列表项") == "列表项"
+    assert first_content_line("TextField<String> 输入框闪退") == "TextField<String> 输入框闪退"
+    assert first_content_line(shot) == ""
+    assert issue_title("bug", first_content_line(shot), "Discussion #1 的父评论") == "[Bug] Discussion #1 的父评论"
     assert "由 @someone 通过 [`/toissue`](u) 创建" in build_issue_body("k", "l", "someone", "u", "正文")
 
     assert LABEL_ASSIGNMENT in desired_labels(parse("bug 1 m"))
