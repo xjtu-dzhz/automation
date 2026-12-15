@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""讨论区公告分类「通知公告」→ App 公告（bulletin.json，工作流提交到 announce 分支、再传 OSS）。
+"""讨论区公告分类「通知公告」→ App 公告（bulletin.json，工作流提交到 announce 分支）。
 
     python3 announce.py event   # 讨论区有变动（新建 / 编辑 / 关闭 / 删除…）：重建公告，不统计
     python3 announce.py tally   # 每 4 天：统计投票、删已截止投票的票、过期的帖子关掉、生成「大家在问」，再重建
