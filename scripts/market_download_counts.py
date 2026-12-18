@@ -3,57 +3,28 @@
 import argparse
 import json
 import os
-import re
 import urllib.parse
-from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from discussion_commands import GitHub, GitHubError
-from plugin_market import Conflict, MarketError, _read_contents, _replace_plugin, push_commit
+from plugin_market import (
+    Conflict, MarketError, _read_contents, _replace_plugin, invalidate_download_count, push_commit, source_for,
+)
 
 INDEX = "services/web/public/plugin-market.json"
 PAGE_SIZE = 100
-REPO = re.compile(r"[a-zA-Z0-9-]+/(?!\.{1,2}$)[\w.-]+", re.ASCII)
-RELEASE_ASSET = re.compile(r"/([\w.-]+/[\w.-]+)/releases/(?:download/([^/]+)|latest/download)/([^/]+)")
-ASSET_NAME = re.compile(r"(?:[\w.-]|\{id\}|\{version\})+\.(?i:zip)", re.ASCII)
 
 
-@dataclass(frozen=True)
-class Source:
-    repository: str
-    names: tuple[str, ...]
-
-
-def source_for(entry):
-    if "downloadCountSource" in entry:
-        configured = entry["downloadCountSource"]
-        if not isinstance(configured, dict):
-            raise MarketError("downloadCountSource 必须是对象")
-        repo, names = configured.get("repository"), configured.get("assetNames")
-        if not isinstance(repo, str) or not REPO.fullmatch(repo) or not isinstance(names, list) or not names:
-            raise MarketError("统计源须提供 repository 和 assetNames")
-        if not all(isinstance(name, str) and ASSET_NAME.fullmatch(name) for name in names):
-            raise MarketError("assetNames 仅支持 ZIP 文件名及 {id}、{version} 占位")
-        return Source(repo, tuple(names))
-
-    for url in [entry.get("download"), *(entry.get("mirrors") or [])]:
-        if not isinstance(url, str):
-            continue
-        parsed = urllib.parse.urlsplit(url)
-        match = RELEASE_ASSET.fullmatch(parsed.path)
-        if parsed.scheme != "https" or parsed.netloc.lower() != "github.com" or not match:
-            continue
-        repo, tag, name = match.groups()
-        name = urllib.parse.unquote(name)
-        if not REPO.fullmatch(repo) or not ASSET_NAME.fullmatch(name) or "{" in name:
-            continue
-        if tag and name[:-4] == f"{entry['id']}-{urllib.parse.unquote(tag).removeprefix('v')}":
-            name = "{id}-{version}" + name[-4:]
-        return Source(repo, (name,))
-    return None
+class NonPublicSource(MarketError):
+    pass
 
 
 def list_releases(rest, repository):
+    status, metadata = rest("GET", f"/repos/{repository}", None)
+    if status != 200 or not isinstance(metadata, dict):
+        raise MarketError(f"无法确认 Release 仓库的公开性（HTTP {status}）")
+    if metadata.get("private") is not False or metadata.get("visibility") != "public":
+        raise NonPublicSource("仅统计公开仓库的附件")
     releases = []
     page = 1
     while True:
@@ -92,35 +63,39 @@ def update_counts(raw, rest, updated_at):
     failures = 0
     for entry in index["plugins"]:
         plugin_id = entry["id"]
+        replacement = dict(entry)
         try:
             source = source_for(entry)
-            if source is None:
-                continue
-            key = source.repository.lower()
-            if key not in releases_by_repo:
-                try:
-                    releases_by_repo[key] = list_releases(rest, source.repository)
-                except (MarketError, GitHubError, ValueError) as error:
-                    releases_by_repo[key] = error
-            releases = releases_by_repo[key]
-            if isinstance(releases, Exception):
-                raise releases
-            count = download_count(plugin_id, source, releases)
+            origin = source.key() if source else None
+            if "downloadCountOrigin" in entry and entry["downloadCountOrigin"] != origin:
+                invalidate_download_count(replacement)
+            if source is not None:
+                key = source.repository.lower()
+                if key not in releases_by_repo:
+                    try:
+                        releases_by_repo[key] = list_releases(rest, source.repository)
+                    except (MarketError, GitHubError, ValueError) as error:
+                        releases_by_repo[key] = error
+                releases = releases_by_repo[key]
+                if isinstance(releases, Exception):
+                    raise releases
+                count = download_count(plugin_id, source, releases)
+                if count is None:
+                    print(f"{plugin_id}：未匹配到正式发布的插件附件")
+                else:
+                    print(f"{plugin_id}：{count} 次")
+                    replacement.update(downloadCount=count, downloadCountUpdatedAt=updated_at, downloadCountOrigin=origin)
         except (MarketError, GitHubError, KeyError, TypeError, ValueError) as error:
-            print(f"{plugin_id}：保留上次统计（{error}）")
+            if isinstance(error, NonPublicSource):
+                invalidate_download_count(replacement)
+            print(f"{plugin_id}：本次统计失败（{error}）")
             failures += 1
-            continue
-        if count is None:
-            print(f"{plugin_id}：未匹配到正式发布的插件附件")
-            continue
-        print(f"{plugin_id}：{count} 次")
-        replacement = dict(entry, downloadCount=count, downloadCountUpdatedAt=updated_at)
         if replacement != entry:
             updated = _replace_plugin(updated, replacement)
     return updated, failures
 
 
-def sync(rest, repository, branch, updated_at, *, dry_run=False):
+def sync(rest, repository, branch, updated_at, *, releases_rest, dry_run=False):
     ref = urllib.parse.quote(branch, safe="/")
     for attempt in range(3):
         status, data = rest("GET", f"/repos/{repository}/git/ref/heads/{ref}", None)
@@ -130,7 +105,7 @@ def sync(rest, repository, branch, updated_at, *, dry_run=False):
         raw = _read_contents(rest, repository, INDEX, head)
         if raw is None:
             raise MarketError("找不到市场目录")
-        updated, failures = update_counts(raw, rest, updated_at)
+        updated, failures = update_counts(raw, releases_rest, updated_at)
         if dry_run or updated == raw:
             return failures
         try:
@@ -152,7 +127,7 @@ def main():
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     failures = sync(
         GitHub(token).rest, os.environ.get("MARKET_REPO", "xjtu-dzhz/dzhz-server"),
-        "main", now, dry_run=args.dry_run,
+        "main", now, releases_rest=GitHub(os.environ.get("GITHUB_TOKEN", "")).rest, dry_run=args.dry_run,
     )
     return int(failures > 0)
 

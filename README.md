@@ -33,10 +33,11 @@ dzhz 的默认分支只保留事件入口，用 `uses: xjtu-dzhz/automation/.git
 
 ## 插件下载量
 
-dzhz 默认分支每日调用 `market-download-counts.yml`，复用 `MARKET_SYNC_TOKEN` 读取 Release 并写入市场索引。
-脚本按正式 Release 的插件 ZIP 附件累计下载次数，只更新条目的 `downloadCount` 和
-`downloadCountUpdatedAt`。它从实际下载地址识别来源，也支持条目指定 `downloadCountSource`。
-同步遇到并发上架或更新时会读取当前分支重新计算。部分来源失败时保留原值，任务报告失败以便排查。
+dzhz 默认分支每日调用 `market-download-counts.yml`。任务用只读 `GITHUB_TOKEN` 查询公开 Release，
+用 `MARKET_SYNC_TOKEN` 读写市场索引。
+脚本按正式 Release 的插件 ZIP 附件累计下载次数，更新 `downloadCount`、`downloadCountUpdatedAt`
+和记录实际统计来源的 `downloadCountOrigin`。它从实际下载地址识别来源，也支持条目指定 `downloadCountSource`。
+并发上架或更新时重新读取当前分支。同一来源的查询失败时保留原值，来源改变时清除旧统计。
 
 可从 dzhz 的 Actions 手动运行「Sync plugin download counts」。手动运行默认只预览，不提交索引。
 

@@ -31,6 +31,14 @@ def catalog(*entries):
     return json.dumps({"schema": 1, "updatedAt": "unchanged", "plugins": entries}, indent=2) + "\n"
 
 
+def public_releases(rest):
+    def read(method, url, body):
+        if "/releases?" not in url:
+            return 200, {"visibility": "public", "private": False}
+        return rest(method, url, body)
+    return read
+
+
 class MarketDownloadCountsTest(unittest.TestCase):
     def test_paginated_stable_zip_totals_and_known_zero(self):
         first = release("v1.0", (1, "group-1.0.zip", 3), (2, "checksums.txt", 40), (3, "other.zip", 99))
@@ -47,7 +55,7 @@ class MarketDownloadCountsTest(unittest.TestCase):
             return 200, pages[int(url.rsplit("=", 1)[1]) - 1]
 
         with patch("market_download_counts.PAGE_SIZE", 2):
-            updated, failures = update_counts(catalog(entry(), entry("zero"), entry("unknown")), rest, NOW)
+            updated, failures = update_counts(catalog(entry(), entry("zero"), entry("unknown")), public_releases(rest), NOW)
         data = json.loads(updated)
         self.assertEqual(len(requested), 3)  # 一个仓库只分页一次
         self.assertEqual(failures, 0)
@@ -75,17 +83,16 @@ class MarketDownloadCountsTest(unittest.TestCase):
         self.assertEqual(source_for(tagged).names, ("{id}-{version}.ZiP",))
         releases = [release("v0.9", (1, "plugin.zip", 100), (2, "plugin.ZIP", 5), (3, "group-0.9.ZiP", 7))]
         for plugin, expected in ((latest, 5), (configured, 5), (tagged, 7)):
-            updated, failures = update_counts(catalog(plugin), lambda *_: (200, releases), NOW)
+            updated, failures = update_counts(catalog(plugin), public_releases(lambda *_: (200, releases)), NOW)
             self.assertEqual(failures, 0)
             self.assertEqual(json.loads(updated)["plugins"][0]["downloadCount"], expected)
 
     def test_partial_repository_failure_keeps_previous_result(self):
         first = release("v1.0", (1, "group-1.0.zip", 3))
-        previous = entry(downloadCount=27, downloadCountUpdatedAt="old")
+        previous = entry(downloadCount=27, downloadCountUpdatedAt="old", downloadCountOrigin=source_for(entry()).key())
+        rest = public_releases(lambda _, url, __: (200, [first]) if url.endswith("page=1") else (503, {}))
         with patch("market_download_counts.PAGE_SIZE", 1):
-            updated, failures = update_counts(
-                catalog(previous), lambda _, url, __: (200, [first]) if url.endswith("page=1") else (503, {}), NOW,
-            )
+            updated, failures = update_counts(catalog(previous), rest, NOW)
         self.assertEqual(failures, 1)
         self.assertEqual(updated, catalog(previous))
 
@@ -101,18 +108,22 @@ class MarketDownloadCountsTest(unittest.TestCase):
             if "/contents/" in url:
                 raw = latest if url.endswith("ref=new") else previous
                 return 200, {"encoding": "base64", "content": base64.b64encode(raw.encode()).decode()}
-            return 200, [release("v1.0", (1, "group-1.0.zip", 4))]
+            self.fail(f"Unexpected catalog request: {url}")
 
         with patch("market_download_counts.push_commit", side_effect=[Conflict(), "commit"]) as commit:
-            self.assertEqual(sync(rest, "org/catalog", "main", NOW), 0)
+            read = public_releases(lambda *_: (200, [release("v1.0", (1, "group-1.0.zip", 4))]))
+            self.assertEqual(sync(rest, "org/catalog", "main", NOW, releases_rest=read), 0)
         self.assertEqual([args.args[3] for args in commit.call_args_list], ["old", "new"])
         result = json.loads(commit.call_args.args[4][INDEX])["plugins"][0]
-        self.assertEqual(result, dict(latest_entry, downloadCount=4, downloadCountUpdatedAt=NOW))
+        self.assertEqual(result, dict(
+            latest_entry, downloadCount=4, downloadCountUpdatedAt=NOW, downloadCountOrigin=source_for(latest_entry).key(),
+        ))
 
     def test_market_version_update_retains_download_count_fields(self):
         index = json.loads(_sample_index())
         existing = index["plugins"][0]
-        existing.update(downloadCount=7, downloadCountUpdatedAt=NOW)
+        existing["download"] = f"https://github.com/{REPO}/releases/download/v1.0.1/plugin.zip"
+        existing.update(downloadCount=7, downloadCountUpdatedAt=NOW, downloadCountOrigin=source_for(existing).key())
         package = _sample_package(version="1.0.3", code=15)
         updated = plan_update(
             json.dumps(index), index, {}, package, f"https://github.com/{REPO}/releases/download/v1.0.3/plugin.zip",
@@ -120,6 +131,34 @@ class MarketDownloadCountsTest(unittest.TestCase):
         ).entry
         self.assertEqual(updated["downloadCount"], 7)
         self.assertEqual(updated["downloadCountUpdatedAt"], NOW)
+        moved = plan_update(
+            json.dumps(index), index, {}, package, "https://github.com/owner/moved/releases/download/v1.0.3/plugin.zip",
+            project_url_fallback="", tags=None, featured=None,
+        ).entry
+        self.assertNotIn("downloadCount", moved)
+        self.assertNotIn("downloadCountOrigin", moved)
+
+    def test_does_not_query_releases_from_a_non_public_repository(self):
+        def rest(_, url, __):
+            self.assertEqual(url, f"/repos/{REPO}")
+            return 200, {"private": True, "visibility": "private"}
+
+        existing = entry(downloadCount=5, downloadCountUpdatedAt="old")
+        updated, failures = update_counts(catalog(existing), rest, NOW)
+        self.assertEqual(failures, 1)
+        self.assertEqual(json.loads(updated)["plugins"], [entry()])
+
+    def test_clears_stale_count_when_source_changes_even_if_new_query_fails(self):
+        moved = entry(
+            download="https://github.com/owner/moved/releases/latest/download/plugin.zip",
+            downloadCount=5, downloadCountUpdatedAt="old", downloadCountOrigin=source_for(entry()).key(),
+        )
+        updated, failures = update_counts(catalog(moved), public_releases(lambda *_: (500, {})), NOW)
+        self.assertEqual(failures, 1)
+        current = json.loads(updated)["plugins"][0]
+        self.assertNotIn("downloadCount", current)
+        self.assertNotIn("downloadCountUpdatedAt", current)
+        self.assertNotIn("downloadCountOrigin", current)
 
 
 if __name__ == "__main__":
