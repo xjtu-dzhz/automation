@@ -29,6 +29,7 @@ jobs:
       - name: Update GitHub Release totals
         env:
           MARKET_SYNC_TOKEN: ${{ secrets.MARKET_SYNC_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           if [[ "$DRY_RUN" == true ]]; then

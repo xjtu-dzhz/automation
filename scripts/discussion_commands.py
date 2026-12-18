@@ -255,10 +255,11 @@ class GitHub:
 
     def rest(self, method: str, path: str, body: Optional[dict[str, Any]] = None) -> tuple[int, dict[str, Any]]:
         headers = {
-            "Authorization": f"bearer {self.token}",
             "Accept": "application/vnd.github+json",
             "User-Agent": "xjtu-toolbox-discussion-bot",
         }
+        if self.token:
+            headers["Authorization"] = f"bearer {self.token}"
         if body is not None:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(
