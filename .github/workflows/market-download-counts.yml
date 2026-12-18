@@ -1,0 +1,38 @@
+name: Sync plugin downloads (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      dry_run:
+        default: false
+        type: boolean
+    secrets:
+      MARKET_SYNC_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: xjtu-dzhz/automation
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Update GitHub Release totals
+        env:
+          MARKET_SYNC_TOKEN: ${{ secrets.MARKET_SYNC_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ "$DRY_RUN" == true ]]; then
+            python3 scripts/market_download_counts.py --dry-run
+          else
+            python3 scripts/market_download_counts.py
+          fi
