@@ -66,6 +66,19 @@ class MarketDownloadCountsTest(unittest.TestCase):
         self.assertEqual(source_for(mirror).repository, "owner/previous")
         self.assertEqual(source_for(mirror).names, ("old.zip", "{id}-{version}.zip"))
 
+    def test_latest_alias_and_uppercase_zip_keep_the_exact_asset_name(self):
+        latest = entry(download=f"https://github.com/{REPO}/releases/latest/download/plugin.ZIP")
+        tagged = entry(download=f"https://github.com/{REPO}/releases/download/v1.0/group-1.0.ZiP")
+        configured = dict(latest, downloadCountSource={"repository": REPO, "assetNames": ["plugin.ZIP"]})
+        self.assertEqual(source_for(latest).names, ("plugin.ZIP",))
+        self.assertEqual(source_for(configured), source_for(latest))
+        self.assertEqual(source_for(tagged).names, ("{id}-{version}.ZiP",))
+        releases = [release("v0.9", (1, "plugin.zip", 100), (2, "plugin.ZIP", 5), (3, "group-0.9.ZiP", 7))]
+        for plugin, expected in ((latest, 5), (configured, 5), (tagged, 7)):
+            updated, failures = update_counts(catalog(plugin), lambda *_: (200, releases), NOW)
+            self.assertEqual(failures, 0)
+            self.assertEqual(json.loads(updated)["plugins"][0]["downloadCount"], expected)
+
     def test_partial_repository_failure_keeps_previous_result(self):
         first = release("v1.0", (1, "group-1.0.zip", 3))
         previous = entry(downloadCount=27, downloadCountUpdatedAt="old")

@@ -14,8 +14,8 @@ from plugin_market import Conflict, MarketError, _read_contents, _replace_plugin
 INDEX = "services/web/public/plugin-market.json"
 PAGE_SIZE = 100
 REPO = re.compile(r"[a-zA-Z0-9-]+/(?!\.{1,2}$)[\w.-]+", re.ASCII)
-RELEASE_ASSET = re.compile(r"/([\w.-]+/[\w.-]+)/releases/download/([^/]+)/([^/]+)")
-ASSET_NAME = re.compile(r"(?:[\w.-]|\{id\}|\{version\})+\.zip", re.ASCII)
+RELEASE_ASSET = re.compile(r"/([\w.-]+/[\w.-]+)/releases/(?:download/([^/]+)|latest/download)/([^/]+)")
+ASSET_NAME = re.compile(r"(?:[\w.-]|\{id\}|\{version\})+\.(?i:zip)", re.ASCII)
 
 
 @dataclass(frozen=True)
@@ -43,11 +43,12 @@ def source_for(entry):
         match = RELEASE_ASSET.fullmatch(parsed.path)
         if parsed.scheme != "https" or parsed.netloc.lower() != "github.com" or not match:
             continue
-        repo, tag, name = (urllib.parse.unquote(value) for value in match.groups())
+        repo, tag, name = match.groups()
+        name = urllib.parse.unquote(name)
         if not REPO.fullmatch(repo) or not ASSET_NAME.fullmatch(name) or "{" in name:
             continue
-        if name == f"{entry['id']}-{tag.removeprefix('v')}.zip":
-            name = "{id}-{version}.zip"
+        if tag and name[:-4] == f"{entry['id']}-{urllib.parse.unquote(tag).removeprefix('v')}":
+            name = "{id}-{version}" + name[-4:]
         return Source(repo, (name,))
     return None
 
