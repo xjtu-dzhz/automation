@@ -83,6 +83,57 @@ class MarketMirror:
     upload: Callable[[], None]
 
 
+REPO = re.compile(r"[a-zA-Z0-9-]+/(?!\.{1,2}$)[\w.-]+", re.ASCII)
+RELEASE_ASSET = re.compile(r"/([\w.-]+/[\w.-]+)/releases/(?:download/([^/]+)|latest/download)/([^/]+)")
+ASSET_NAME = re.compile(r"(?:[\w.-]|\{id\}|\{version\})+\.(?i:zip)", re.ASCII)
+
+
+@dataclass(frozen=True)
+class DownloadCountSource:
+    repository: str
+    names: tuple[str, ...]
+
+    def key(self) -> dict[str, Any]:
+        return {"repository": self.repository.lower(), "assetNames": sorted(set(self.names))}
+
+
+def source_for(entry: dict[str, Any]) -> DownloadCountSource | None:
+    if "downloadCountSource" in entry:
+        configured = entry["downloadCountSource"]
+        if not isinstance(configured, dict):
+            raise MarketError("downloadCountSource 必须是对象")
+        repo, names = configured.get("repository"), configured.get("assetNames")
+        if not isinstance(repo, str) or not REPO.fullmatch(repo) or not isinstance(names, list) or not names:
+            raise MarketError("统计源须提供 repository 和 assetNames")
+        if not all(isinstance(name, str) and ASSET_NAME.fullmatch(name) for name in names):
+            raise MarketError("assetNames 仅支持 ZIP 文件名及 {id}、{version} 占位")
+        return DownloadCountSource(repo, tuple(names))
+
+    for url in [entry.get("download"), *(entry.get("mirrors") or [])]:
+        if not isinstance(url, str):
+            continue
+        parsed = urllib.parse.urlsplit(url)
+        match = RELEASE_ASSET.fullmatch(parsed.path)
+        if parsed.scheme != "https" or parsed.netloc.lower() != "github.com" or not match:
+            continue
+        repo, tag, name = match.groups()
+        name = urllib.parse.unquote(name)
+        if not REPO.fullmatch(repo) or not ASSET_NAME.fullmatch(name) or "{" in name:
+            continue
+        if tag and name[:-4] == f"{entry['id']}-{urllib.parse.unquote(tag).removeprefix('v')}":
+            name = "{id}-{version}" + name[-4:]
+        return DownloadCountSource(repo, (name,))
+    return None
+
+
+DOWNLOAD_COUNT_FIELDS = ("downloadCount", "downloadCountUpdatedAt", "downloadCountOrigin")
+
+
+def invalidate_download_count(entry: dict[str, Any]) -> None:
+    for key in DOWNLOAD_COUNT_FIELDS:
+        entry.pop(key, None)
+
+
 def mirror_object_key(package: Package) -> str:
     return f"plugins/{package.manifest['id']}/{package.manifest['versionCode']}/{package.sha256}.zip"
 
@@ -731,6 +782,13 @@ def plan_update(
             if url != download_url and not _is_managed_mirror(url, package)
         ]
     if previous is not None:
+        if any(key in entry for key in DOWNLOAD_COUNT_FIELDS):
+            try:
+                old_source, new_source = source_for(previous), source_for(entry)
+                if old_source is None or new_source is None or old_source.key() != new_source.key():
+                    invalidate_download_count(entry)
+            except (MarketError, TypeError, ValueError):
+                invalidate_download_count(entry)
         for key in ("download", "mirrors"):
             if previous.get(key) != entry.get(key) and (key != "download" or same_version):
                 changes.append(f"`{key}`：{_short(previous.get(key))} → {_short(entry.get(key))}")
