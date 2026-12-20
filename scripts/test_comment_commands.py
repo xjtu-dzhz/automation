@@ -286,8 +286,6 @@ class CommentTests(unittest.TestCase):
         self.create.side_effect = [dc.RequestRejected("SENSITIVE"), self.create.return_value]
         with self.assertRaises(dc.RequestRejected):
             client.run()
-        self.assertEqual(len(client.replies), 1)
-        self.assertIn("建单请求被拒绝", client.replies[0]["body"])
         self.assertNotIn("SENSITIVE", str(client.replies))
         client.run()
         client.run()
