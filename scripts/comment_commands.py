@@ -9,6 +9,10 @@ from pathlib import Path
 import discussion_commands as dc
 
 
+class ReportedRejection(dc.RequestRejected):
+    """The failure was already recorded in the original receipt."""
+
+
 class Uncertain(Exception):
     """The existing reservation must survive a retry."""
 
@@ -160,7 +164,7 @@ def convert(client, repo, thread, comment, parsed, source):
         # Only a rejected creation can release the reservation. PATCH failure
         # after a successful creation must retain it.
         thread.edit(client, receipt, "建单请求被拒绝，检查权限后可重跑。" + link)
-        raise
+        raise ReportedRejection("Issue creation rejected") from None
     except Exception:
         raise Uncertain() from None
     try:
@@ -214,6 +218,8 @@ def handle(client, repo, event, comment_id, actor):
         thread.reply(client, "用法：\x60/toissue bug|feature 0|1|2|3 xs|s|m|l [qt] [@用户]\x60")
     except dc.CommandFailure as exc:
         thread.reply(client, exc.message)
+    except ReportedRejection:
+        raise
     except Uncertain:
         thread.reply(client, "建单结果待核对，已阻止重复提交。请重跑原工作流，勿另发命令。")
         raise
