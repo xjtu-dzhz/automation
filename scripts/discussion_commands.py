@@ -197,6 +197,10 @@ class GitHubError(RuntimeError):
         self.errors = errors or []
 
 
+class RequestRejected(GitHubError):
+    """The HTTP request was rejected before execution."""
+
+
 class GitHub:
     """最小 GraphQL / REST 客户端，只用标准库。"""
 
@@ -236,7 +240,7 @@ class GitHub:
                 body = error.read().decode("utf-8", "replace")
                 # 401/403 是权限或 token 问题，重试没有意义。
                 if error.code in (401, 403):
-                    raise GitHubError(f"GraphQL 请求被拒绝（HTTP {error.code}）：{' '.join(body.split())[:500]}") from None
+                    raise RequestRejected(f"GraphQL 请求被拒绝（HTTP {error.code}）：{' '.join(body.split())[:500]}") from None
                 last_error = f"HTTP {error.code}: {' '.join(body.split())[:500]}"
             except (urllib.error.URLError, TimeoutError, OSError) as error:
                 last_error = f"{type(error).__name__}: {error}"

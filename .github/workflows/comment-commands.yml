@@ -1,0 +1,32 @@
+name: Convert comments into issues
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Different review replies can select the same root. Queue all requests,
+    # including reruns, before reading the receipt or writing to GitHub.
+    concurrency:
+      group: toissue-comments-v1
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: xjtu-dzhz/automation
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: python3 scripts/comment_commands.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
