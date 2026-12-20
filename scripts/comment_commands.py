@@ -106,26 +106,40 @@ def bot(row):
     return row["user"]["login"] == "github-actions[bot]"
 
 
-def convert(client, repo, thread, comment, parsed, source):
-    marker = f"<!-- toissue:receipt={source.key} -->\n"
+def receipts(client, thread):
     for row in pages(client, thread.comments):
-        if not bot(row) or not row["body"].startswith(marker):
-            continue
-        result = row["body"][len(marker):]
-        if result.startswith("已创建 issue #"):
-            if comment["html_url"] not in result:
-                thread.reply(client, result)
-            return
+        if bot(row):
+            match = re.match(r"<!-- toissue:receipt=((?:issue|pr|review)-comment:[0-9]+) -->\n",
+                             row["body"] or "")
+            if match:
+                yield match[1], row
+
+
+def original_command(row):
+    # Only the standalone link before any optional parsing warnings counts.
+    return row["body"].splitlines()[3]
+
+
+def report_existing(client, thread, row, key, command_link):
+    marker, result = row["body"].split("\n", 1)
+    original = original_command(row)
+    if not result.startswith("已创建 issue #"):
         # Never repeat a non-idempotent mutation after an ambiguous response.
         # List directly (including closed issues), without the search index.
         for issue in pages(client, thread.base + "/issues?state=all&sort=created&direction=desc"):
             if (bot(issue) and "pull_request" not in issue and
-                    (issue["body"] or "").startswith(f"<!-- toissue:source={source.key} -->\n")):
-                result = f"已创建 issue #{issue['number']}：{issue['html_url']}"
-                thread.edit(client, row["id"], marker + result + f"\n\n[命令]({comment['html_url']})")
-                return
-        raise Uncertain()
+                    (issue["body"] or "").startswith(f"<!-- toissue:source={key} -->\n")):
+                result = f"已创建 issue #{issue['number']}：{issue['html_url']}\n\n{original}"
+                thread.edit(client, row["id"], marker + "\n" + result)
+                break
+        else:
+            raise Uncertain()
+    if command_link != original:
+        thread.reply(client, result.splitlines()[0] + f"\n\n原{original} · 本次{command_link}")
 
+
+def convert(client, repo, thread, comment, parsed, source):
+    marker = f"<!-- toissue:receipt={source.key} -->\n"
     owner, name = repo.split("/")
     labels = dc.fetch_label_map(client, owner, name)
     desired = dc.desired_labels(parsed)
@@ -142,6 +156,14 @@ def convert(client, repo, thread, comment, parsed, source):
     try:
         issue = dc.create_issue(client, repository_id, title, body,
                                 [labels[k] for k in sorted(desired)], assignee)
+    except dc.RequestRejected:
+        # Only a rejected creation can release the reservation. PATCH failure
+        # after a successful creation must retain it.
+        thread.edit(client, receipt, "建单请求被拒绝，检查权限后可重跑。" + link)
+        raise
+    except Exception:
+        raise Uncertain() from None
+    try:
         result = f"已创建 issue #{issue['number']}：{issue['url']}"
         thread.edit(client, receipt, marker + result + link + dc.warning_suffix(parsed.warnings))
     except Exception:
@@ -159,22 +181,34 @@ def handle(client, repo, event, comment_id, actor):
     if user["type"] != "User" or user["login"] != actor or comment["id"] != comment_id:
         return
     found = command(comment["body"])
-    if not found:
+    if not found and os.getenv("GITHUB_RUN_ATTEMPT", "1") == "1":
         return
     url = comment["pull_request_url" if inline else "issue_url"]
     match = re.fullmatch(re.escape(dc.REST_URL + collection) + r"/([1-9][0-9]*)", url, re.I)
     if not match:
         raise dc.GitHubError("Invalid source")
     thread = Thread(base, int(match[1]), comment.get("in_reply_to_id") or comment_id, inline)
-    args, index = found
     try:
         access = request(client, "GET", f"{base}/collaborators/{actor}/permission")
         # REST reports the legacy permission 'read' for the triage role.
         levels = dc.REPOSITORY_PERMISSION_LEVELS
         if max(levels.get(access.get(k), 0) for k in ("permission", "role_name")) < levels["triage"]:
+            if not found:
+                return
             raise dc.CommandFailure("需要仓库 triage 或更高权限。")
+        # Reconcile by the original command before parsing edited text.
+        link = f"[命令]({comment['html_url']})"
+        existing = dict(receipts(client, thread))
+        for key, row in existing.items():
+            if link == original_command(row):
+                return report_existing(client, thread, row, key, link)
+        if not found:
+            return
+        args, index = found
         parsed = dc.parse_toissue(args)
         source = source_for(client, thread, comment, index)
+        if source.key in existing:
+            return report_existing(client, thread, existing[source.key], source.key, link)
         convert(client, repo, thread, comment, parsed, source)
     except (dc.UsageNeeded, dc.ParseError):
         thread.reply(client, "用法：\x60/toissue bug|feature 0|1|2|3 xs|s|m|l [qt] [@用户]\x60")

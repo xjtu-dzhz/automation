@@ -280,3 +280,48 @@ class CommentTests(unittest.TestCase):
             payload.update(action="created", comment={"id": 5}, sender={"login": "bob"})
             dispatch("issue_comment")
             self.assertEqual(handle.call_args.args[1:], ("o/r", "issue_comment", 5, "bob"))
+
+    def test_rejected_create_allows_retry(self):
+        client = FakeGitHub(EXPLICIT)
+        self.create.side_effect = [dc.RequestRejected("SENSITIVE"), self.create.return_value]
+        with self.assertRaises(dc.RequestRejected):
+            client.run()
+        self.assertNotIn("SENSITIVE", str(client.replies))
+        client.run()
+        client.run()
+        self.assertEqual(self.create.call_count, 2)
+        self.assertIn("#42", client.replies[-1]["body"])
+
+    def test_recovery_keeps_original_command_after_edit_or_second_request(self):
+        import os
+        for edited in (True, False):
+            client = FakeGitHub(COMMAND, inline=True)
+            client.comment["in_reply_to_id"] = 11
+            link = client.comment["html_url"]
+            original = client.rest
+
+            def delayed(method, path, body=None):
+                if method == "PATCH" and not client.replies[0].get("visible"):
+                    return 500, {}
+                if path.startswith("/repos/o/r/issues?"):
+                    return 200, [dict(user={"login": "github-actions[bot]"}, number=42,
+                                      body=self.create.call_args.args[3],
+                                      html_url="https://github.com/o/r/issues/42")]
+                return original(method, path, body)
+
+            client.rest = delayed
+            with self.assertRaises(commands.Uncertain):
+                client.run()
+            client.replies[0]["visible"] = True
+            if edited:
+                client.comment["body"] = "Updated"
+            else:
+                client.comment.update(id=1, html_url=link[:-1])
+            with patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"):
+                client.run()
+            self.assertIn(f"({link})", client.replies[0]["body"])
+            self.assertIn("#42", client.replies[0]["body"])
+            if not edited:
+                self.assertIn(f"({link[:-1]})", client.replies[-1]["body"])
+            self.create.assert_called_once()
+            self.create.reset_mock()

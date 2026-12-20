@@ -75,9 +75,12 @@ python3 scripts/discussion_commands.py --self-test
 调用方在默认分支用 issue_comment.created 处理普通评论。行内事件在 PR 上只发无权限信号，
 默认分支的 workflow_run 校验路径、事件、仓库、结果和数字 ID。两种入口都从调用仓库重新读取评论，
 校验作者与事件操作者一致并实时查权限。写任务仅检出固定版本的 automation，不执行 PR 代码、不取产物，
-不传入 Discussion 的密钥。将调用方 toissue.yml 中的 workflow 和 ref 同时固定到通过 Test 的提交。
+不传入 Discussion 的密钥。调用方的行内信号文件必须为 `.github/workflows/toissue-review.yml`，监听 pull_request_review_comment.created，
+命中命令时运行标题须为 `review-comment-${{ github.event.comment.id }}`，无关评论可以标为 ignored。
+在 `.github/workflows/toissue.yml` 中通过 workflow_run.completed 监听该信号的工作流名称，
+并将可复用工作流和 ref 同时固定到通过 Test 的提交。
 
 - 写任务共用一个并发组，最多排队 100 个，检查回执和建单串行执行。超出队列的任务需重跑。
 - 普通来源按 issue-comment 或 pr-comment 加命令评论 ID 去重。行内来源按 review-comment 加选中评论 ID 去重，多次直接转换同一根评论只创建一次。不同命令显式给出的内容或引用相互独立。已有单返回原结果，参数仅首次建单生效。
-- 创建前先在原对话或行内线程写机器人回执，成功后更新为链接。重跑读取回执，不依赖搜索索引。若响应丢失或更新回执失败，重跑会分页核对所有状态的机器人 Issue 和来源标记。找不到时停止并提示人工核对，绝不自动重发创建请求。
+- 创建前先在原对话或行内线程写机器人回执，成功后更新为链接。重跑读取回执，不依赖搜索索引。创建请求明确被 HTTP 401/403 拒绝时，修复权限后可重跑。若响应丢失、返回部分错误或更新回执失败，重跑会分页核对所有状态的机器人 Issue 和来源标记。找不到时停止并提示人工核对，绝不自动重发创建请求。
 - 请保留机器人回执及来源标记。若创建前中断，维护者确认没有同来源 Issue、也没有在途任务后，才能删除待核对回执并重跑原任务。删除回执、另发命令或改变来源可能破坏去重。无法读取评论或写回复时，任务失败，日志仅显示通用错误。
